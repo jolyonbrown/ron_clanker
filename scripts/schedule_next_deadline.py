@@ -263,14 +263,28 @@ def schedule_deadline(hours_before: float = 6.0, check_only: bool = False) -> in
     if check_only:
         return 0
 
-    # Check if already scheduled
+    # Check if already scheduled — but never trust the state file alone.
+    # The pipeline runs as a TRANSIENT systemd unit, which does not
+    # survive a reboot, while this JSON marker does. That divergence
+    # nearly cost us GW1 2026-27: the timer was created in July, a
+    # reboot killed it, and every 2h check skipped on the stale marker.
     state = load_scheduler_state()
     if (state.get('gameweek') == gw and
             state.get('scheduled') and
             state.get('run_time') == run_time_utc.isoformat()):
-        print(f"\nAlready scheduled for GW{gw}")
-        logger.info(f"GW{gw} pipeline already scheduled for {run_time_local}")
-        return 0
+        unit_check = subprocess.run(
+            ['systemctl', '--user', 'is-active', f'ron-gw{gw}-pipeline.timer'],
+            capture_output=True, text=True,
+        )
+        if unit_check.stdout.strip() == 'active':
+            print(f"\nAlready scheduled for GW{gw}")
+            logger.info(f"GW{gw} pipeline already scheduled for {run_time_local}")
+            return 0
+        logger.warning(
+            f"State file says GW{gw} is scheduled but "
+            f"ron-gw{gw}-pipeline.timer is not active (lost transient "
+            f"unit, e.g. after reboot) — rescheduling")
+        print(f"\nStale schedule marker for GW{gw} (timer unit missing) — rescheduling")
 
     # Check if run time is in the past
     if run_time_utc < now:
