@@ -463,13 +463,19 @@ class RonManager(BaseAgent):
             ORDER BY created_at DESC
         """, (cutoff.isoformat(),))
 
-        # Also check youtube_intelligence table
-        youtube_rows = self.db.execute_query("""
-            SELECT player_name, intelligence_type, details, confidence, severity
-            FROM youtube_intelligence
-            WHERE extracted_at > ?
-            ORDER BY extracted_at DESC
-        """, (cutoff.isoformat(),))
+        # Also check youtube_intelligence table. It's created on demand by
+        # intelligence/youtube_monitor.py, so on a fresh-season DB it may
+        # not exist yet — treat that as "no intel", never as fatal.
+        try:
+            youtube_rows = self.db.execute_query("""
+                SELECT player_name, intelligence_type, details, confidence, severity
+                FROM youtube_intelligence
+                WHERE extracted_at > ?
+                ORDER BY extracted_at DESC
+            """, (cutoff.isoformat(),))
+        except Exception as e:
+            logger.debug(f"youtube_intelligence unavailable: {e}")
+            youtube_rows = []
 
         intelligence = {}
 
@@ -1261,8 +1267,14 @@ Captain: {captain['web_name']}
         # 1. Load current team
         current_team = self.db.get_actual_current_team()
         if not current_team:
-            logger.error("Ron: No current team found in database!")
-            raise ValueError("Current team not found - cannot make weekly decision")
+            # Fresh season: no squad exists yet (entry ids reset every
+            # season). Build the initial 15 from scratch with the full
+            # £100m budget instead of failing.
+            logger.info(
+                "Ron: No current team — fresh season detected. "
+                "Building initial squad from scratch."
+            )
+            return await self._make_initial_squad_decision(gameweek)
 
         logger.info(f"Ron: Current team loaded ({len(current_team)} players)")
 
@@ -1573,6 +1585,110 @@ Captain: {captain['web_name']}
             'squad': new_team,
             'transfers': transfers,
             'chip_used': chip_used,
+            'announcement': announcement
+        }
+
+    async def _make_initial_squad_decision(
+        self,
+        gameweek: int,
+        budget: float = 100.0,
+        horizon: int = 6
+    ) -> Dict[str, Any]:
+        """
+        Build the season's initial 15-player squad from scratch.
+
+        Used at the start of a fresh season when no current team exists
+        (FPL entry ids reset every season). Reuses the wildcard MILP
+        optimizer with an empty current squad and the full starting
+        budget. No transfers, no chip — GW1 squad creation is free.
+        """
+        logger.info(
+            f"Ron: Initial squad build for GW{gameweek} — "
+            f"£{budget:.1f}m budget, {horizon}-GW horizon"
+        )
+
+        # Ensure predictions exist for the horizon (cold-start priors are
+        # cheap — no ML inference on a fresh season).
+        if self.synthesis_engine:
+            for gw in range(gameweek, gameweek + horizon):
+                try:
+                    self.synthesis_engine.run_ml_predictions(gw)
+                except Exception as e:
+                    logger.warning(f"Ron: predictions for GW{gw} failed: {e}")
+
+        rows = self.db.execute_query(
+            "SELECT player_id, gameweek, predicted_points FROM player_predictions "
+            "WHERE gameweek BETWEEN ? AND ?",
+            (gameweek, gameweek + horizon - 1)
+        )
+        multi_gw_predictions: Dict[int, Dict[int, float]] = {}
+        for r in rows:
+            multi_gw_predictions.setdefault(r['player_id'], {})[r['gameweek']] = float(
+                r['predicted_points'] or 0.0
+            )
+        if not multi_gw_predictions:
+            raise ValueError(
+                "No predictions available for initial squad build — "
+                "run data collection first"
+            )
+        if self.prediction_calibrator:
+            try:
+                multi_gw_predictions = self.prediction_calibrator.calibrate_multi(
+                    multi_gw_predictions, as_of_gw=gameweek
+                )
+            except Exception as e:
+                logger.warning(f"Ron: calibration skipped on fresh season: {e}")
+
+        squad_optimizer = SquadOptimizer(self.db)
+        optimized = squad_optimizer.optimize_wildcard(
+            gameweek=gameweek,
+            current_squad=[],
+            bank=budget,
+            multi_gw_predictions=multi_gw_predictions,
+            horizon=horizon,
+            verbose=True
+        )
+        new_team = optimized.players
+        logger.info(
+            f"Ron: Initial squad ready — {optimized.total_xp:.1f}xP over "
+            f"{horizon}GWs, £{optimized.total_cost:.1f}m"
+        )
+
+        new_team = self._assign_squad_positions(new_team, gameweek=gameweek)
+        new_team = self._select_captain(new_team, gameweek=gameweek)
+
+        self._log_decisions(gameweek, new_team, [], None)
+
+        logger.info(f"Ron: Saving initial draft team for GW{gameweek}...")
+        self.db.set_draft_team(gameweek, new_team)
+
+        announcement = self._generate_team_announcement(
+            squad=new_team,
+            gameweek=gameweek,
+            transfers=[],
+            chip_used=None,
+            free_transfers=0,
+            bank=0.0
+        )
+
+        await self.publish_event(
+            EventType.TEAM_SELECTED,
+            {
+                'gameweek': gameweek,
+                'squad': new_team,
+                'transfers': [],
+                'chip_used': None,
+                'announcement': announcement
+            },
+            priority=EventPriority.HIGH
+        )
+
+        logger.info(f"Ron: GW{gameweek} initial squad planning complete!")
+
+        return {
+            'squad': new_team,
+            'transfers': [],
+            'chip_used': None,
             'announcement': announcement
         }
 

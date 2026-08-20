@@ -168,7 +168,12 @@ class FPLSubmissionClient:
 
             if resp.status_code == 200:
                 data = resp.json()
-                if data.get('player', {}).get('entry'):
+                # A valid session proves itself by returning the account
+                # (player) object. Do NOT require player.entry: on a
+                # fresh season entry is None until the initial squad is
+                # created, and rejecting the session here would force a
+                # pointless browser re-login.
+                if data.get('player', {}).get('id') or data.get('player', {}).get('entry'):
                     logger.info("Restored existing FPL session")
                     self.authenticated = True
                     return True
@@ -246,24 +251,72 @@ class FPLSubmissionClient:
                 username_field.fill(self.email)
                 password_field.fill(self.password)
 
-                # Step 5: Click "Sign in"
-                submit_btns = page.locator(
-                    'button[type="submit"], '
-                    'button:has-text("Sign in"), '
-                    'button:has-text("Sign In")'
-                )
-                for i in range(submit_btns.count()):
-                    btn = submit_btns.nth(i)
-                    if btn.is_visible():
-                        btn.click()
-                        break
+                # Step 5: Click "Sign in" — must be scoped to the
+                # credentials form: since the 2026-27 redesign the page
+                # header carries a "Sign In"/"Join myPL" tab toggle that
+                # also matches by text, and clicking it is a no-op
+                # (cost us the first GW1 login attempts, Aug 2026).
+                form_submit = page.locator(
+                    'form:has(#password) button[type="submit"]')
+                if form_submit.count():
+                    form_submit.first.click()
+                else:
+                    page.locator('#password').press('Enter')
 
-                # Wait for redirect back to FPL
+                # Step 5b: wait for redirect back to FPL, completing any
+                # account interstitials on the way. At season start the
+                # account site inserts a "check your preferences" page
+                # (language select + Continue) after sign-in.
                 logger.info("Waiting for authentication...")
-                page.wait_for_url(
-                    'https://fantasy.premierleague.com/**',
-                    timeout=30000,
-                )
+                for _ in range(3):
+                    try:
+                        page.wait_for_url(
+                            'https://fantasy.premierleague.com/**',
+                            timeout=15000,
+                        )
+                        break
+                    except Exception:
+                        if 'account.premierleague.com' not in page.url:
+                            continue
+                        logger.info("Account interstitial detected — completing it")
+                        try:
+                            selects = page.locator('select')
+                            for i in range(selects.count()):
+                                sel = selects.nth(i)
+                                if not sel.is_visible():
+                                    continue
+                                for opt in sel.locator('option').all_inner_texts():
+                                    if 'english' in opt.lower():
+                                        sel.select_option(label=opt)
+                                        break
+                            # Tick the required Terms & Conditions box.
+                            # Marketing-consent boxes ("Yes I agree" to
+                            # emails) are left unchecked on purpose.
+                            boxes = page.locator('input[type="checkbox"]')
+                            for i in range(boxes.count()):
+                                cb = boxes.nth(i)
+                                label = cb.evaluate(
+                                    "el => (el.closest('label')?.innerText"
+                                    " || (el.id && document.querySelector("
+                                    "`label[for='${el.id}']`)?.innerText)"
+                                    " || el.parentElement?.innerText || '')"
+                                ) or ''
+                                if ('terms' in label.lower()
+                                        and not cb.is_checked()):
+                                    cb.check()
+                                    logger.info("Accepted Terms & Conditions")
+                            cont = page.locator(
+                                'button[type="submit"]:visible, '
+                                'button:has-text("Continue"):visible')
+                            if cont.count():
+                                cont.first.click()
+                        except Exception as e:
+                            logger.warning(f"Interstitial handling failed: {e}")
+                else:
+                    page.wait_for_url(
+                        'https://fantasy.premierleague.com/**',
+                        timeout=30000,
+                    )
                 page.wait_for_timeout(3000)
 
                 # Step 6: Extract access token from OIDC storage
@@ -362,6 +415,126 @@ class FPLSubmissionClient:
         except Exception as e:
             logger.error(f"GET my-team request failed: {e}")
             return None
+
+    def get_me(self) -> Optional[Dict]:
+        """
+        Fetch account state from /api/me/ (authenticated).
+
+        `player.entry` is this season's entry id — None until the
+        season's initial squad has been created. Entry ids RESET every
+        season, so the configured FPL_TEAM_ID goes stale each July.
+        """
+        if not self.authenticated:
+            logger.error("Not authenticated - call login() first")
+            return None
+        try:
+            resp = self.session.get(
+                f"{FPL_BASE_URL}/me/", headers=self._authed_headers(),
+                timeout=15)
+            if resp.status_code == 200:
+                return resp.json()
+            logger.error(f"GET /me/ failed: {resp.status_code} - {resp.text[:300]}")
+            return None
+        except Exception as e:
+            logger.error(f"GET /me/ request failed: {e}")
+            return None
+
+    def adopt_entry_id(self) -> Optional[int]:
+        """
+        Resolve this season's entry id from /api/me/ and adopt it,
+        persisting to .env when it differs from the configured id.
+
+        Returns the entry id, or None if the account has no team yet
+        this season (initial squad not created).
+        """
+        me = self.get_me()
+        entry = (me or {}).get('player') or {}
+        entry_id = entry.get('entry')
+        if not entry_id:
+            logger.info("No entry exists for this season yet")
+            return None
+        if entry_id != self.team_id:
+            logger.info(
+                f"Season entry id changed: {self.team_id} -> {entry_id} "
+                f"(entry ids reset each season). Adopting and persisting.")
+            self.team_id = entry_id
+            self._persist_team_id(entry_id)
+        return entry_id
+
+    def _persist_team_id(self, new_id: int):
+        """Rewrite FPL_TEAM_ID in the project .env so every other
+        component (config, trackers, schedulers) picks up the new id."""
+        env_path = project_root / '.env'
+        try:
+            lines = env_path.read_text().splitlines(keepends=True)
+            out, found = [], False
+            for line in lines:
+                if line.startswith('FPL_TEAM_ID='):
+                    out.append(f'FPL_TEAM_ID={new_id}\n')
+                    found = True
+                else:
+                    out.append(line)
+            if not found:
+                out.append(f'FPL_TEAM_ID={new_id}\n')
+            env_path.write_text(''.join(out))
+            os.environ['FPL_TEAM_ID'] = str(new_id)
+            logger.info(f"Persisted FPL_TEAM_ID={new_id} to .env")
+        except Exception as e:
+            logger.error(f"Could not persist team id to .env: {e}")
+
+    def create_initial_squad(
+        self,
+        picks: List[Dict],
+        team_name: str = "Clanker's Cloggers",
+    ) -> SubmissionResult:
+        """
+        Create the season's initial squad (the web 'Enter Squad' flow).
+
+        POST /api/entry-create/ — endpoint and payload captured from the
+        real 2026-27 web flow (network-intercepted 2026-08-20). One call
+        carries the team name, T&C acceptance and all 15 picks, and it
+        CREATES the season's entry (a new entry id every season).
+        Captain, formation and bench order do not exist yet — they are
+        set afterwards via submit_team(), mirroring the web flow.
+
+        Args:
+            picks: 15 dicts of {'element': id, 'purchase_price': tenths}
+            team_name: entry name for the new season
+        """
+        payload = {
+            'email': False,          # marketing consent — deliberately off
+            'favourite_team': None,
+            'name': team_name,
+            'terms_agreed': True,
+            'picks': picks,
+        }
+
+        if self.dry_run:
+            logger.info(f"DRY RUN - would POST to /api/entry-create/: {payload}")
+            return SubmissionResult(
+                success=True, action='initial_squad', gameweek=0,
+                message="DRY RUN - initial squad not submitted", dry_run=True)
+
+        try:
+            resp = self.session.post(
+                f"{FPL_BASE_URL}/entry-create/",
+                json=payload, headers=self._authed_headers(), timeout=30)
+            if resp.status_code in (200, 201):
+                logger.info("Initial squad created successfully")
+                return SubmissionResult(
+                    success=True, action='initial_squad', gameweek=0,
+                    message="Initial squad created")
+            logger.error(
+                f"Initial squad creation failed: {resp.status_code} - "
+                f"{resp.text[:500]}")
+            return SubmissionResult(
+                success=False, action='initial_squad', gameweek=0,
+                message=f"HTTP {resp.status_code}: {resp.text[:300]}")
+        except Exception as e:
+            logger.error(f"Initial squad request failed: {e}")
+            return SubmissionResult(
+                success=False, action='initial_squad', gameweek=0,
+                message=f"Request failed: {e}")
 
     def submit_transfers(
         self,
@@ -564,6 +737,111 @@ class FPLSubmissionClient:
                 message=f"Request failed: {e}"
             )
 
+    def _picks_from_draft(self, draft_team: List[Dict]) -> List[Dict]:
+        """Build the /my-team/ picks payload from a draft_team row set,
+        fixing bench ordering (FPL requires GK at position 12)."""
+        picks_for_api = []
+        bench_players = [p for p in draft_team if p['position'] > 11]
+        bench_gk = [p for p in bench_players if p['element_type'] == 1]
+        bench_outfield = [p for p in bench_players if p['element_type'] != 1]
+
+        for player in draft_team:
+            if player['position'] <= 11:
+                picks_for_api.append({
+                    'element': player['player_id'],
+                    'position': player['position'],
+                    'is_captain': bool(player['is_captain']),
+                    'is_vice_captain': bool(player['is_vice_captain']),
+                })
+
+        # Position 12 must be GK, 13-15 are outfield subs
+        if bench_gk:
+            picks_for_api.append({
+                'element': bench_gk[0]['player_id'],
+                'position': 12,
+                'is_captain': False,
+                'is_vice_captain': False,
+            })
+        for i, player in enumerate(bench_outfield):
+            picks_for_api.append({
+                'element': player['player_id'],
+                'position': 13 + i,
+                'is_captain': False,
+                'is_vice_captain': False,
+            })
+        return picks_for_api
+
+    def _register_initial_squad(self, db: Database, gameweek: int) -> SubmissionResult:
+        """
+        Fresh-season path: the account has no entry yet, so the draft
+        is registered as the initial squad (creates the entry), the new
+        entry id is adopted, then captain/formation/bench are set via
+        the normal team endpoint.
+        """
+        logger.info(f"=== FRESH SEASON: REGISTERING INITIAL SQUAD (GW{gameweek}) ===")
+
+        draft_team = db.get_draft_team(gameweek)
+        if not draft_team:
+            return SubmissionResult(
+                success=False, action='full', gameweek=gameweek,
+                message=f"No draft team found for GW{gameweek}"
+            )
+        if len(draft_team) != 15:
+            return SubmissionResult(
+                success=False, action='full', gameweek=gameweek,
+                message=f"Draft has {len(draft_team)} players, need 15"
+            )
+
+        # entry-create wants {element, purchase_price} pairs; prices come
+        # from the live players table (tenths of £m)
+        ids = [p['player_id'] for p in draft_team]
+        placeholders = ','.join('?' * len(ids))
+        price_rows = db.execute_query(
+            f"SELECT id, now_cost FROM players WHERE id IN ({placeholders})",
+            tuple(ids))
+        prices = {r['id']: r['now_cost'] for r in price_rows}
+        picks = [
+            {'element': p['player_id'],
+             'purchase_price': prices.get(p['player_id'], 0)}
+            for p in sorted(draft_team,
+                            key=lambda p: (p['element_type'], p['position']))
+        ]
+        create_result = self.create_initial_squad(picks)
+        if not create_result.success:
+            create_result.gameweek = gameweek
+            return create_result
+
+        if not self.dry_run:
+            time.sleep(2)
+            entry_id = self.adopt_entry_id()
+            if not entry_id:
+                return SubmissionResult(
+                    success=False, action='full', gameweek=gameweek,
+                    message="Squad created but could not resolve new entry id"
+                )
+            logger.info(f"New season entry id: {entry_id}")
+
+        # Now set formation, captain and bench order
+        picks_for_api = self._picks_from_draft(draft_team)
+        team_result = self.submit_team(picks_for_api)
+        team_result.gameweek = gameweek
+
+        if team_result.success and not self.dry_run:
+            db.confirm_draft_to_current(gameweek)
+            logger.info(f"Initial squad confirmed as current team for GW{gameweek}")
+
+        return SubmissionResult(
+            success=team_result.success,
+            action='full', gameweek=gameweek,
+            message=(f"Initial squad registered (entry {self.team_id})"
+                     if team_result.success
+                     else f"Squad created but team selection failed: "
+                          f"{team_result.message}"),
+            details={'create': create_result.message,
+                     'team': team_result.message},
+            dry_run=self.dry_run,
+        )
+
     def submit_gameweek_from_draft(self, gameweek: int) -> SubmissionResult:
         """
         Submit the full gameweek from draft_team and draft_transfers tables.
@@ -586,10 +864,19 @@ class FPLSubmissionClient:
 
         my_team = self.get_my_team()
         if my_team is None:
-            return SubmissionResult(
-                success=False, action='full', gameweek=gameweek,
-                message="Could not fetch current team from FPL"
-            )
+            # The configured entry id goes stale every July (ids reset
+            # per season), and early in a season the squad may not exist
+            # at all yet. Resolve via /api/me/ before giving up.
+            entry_id = self.adopt_entry_id()
+            if entry_id:
+                my_team = self.get_my_team()
+            if my_team is None:
+                if entry_id is None:
+                    return self._register_initial_squad(db, gameweek)
+                return SubmissionResult(
+                    success=False, action='full', gameweek=gameweek,
+                    message="Could not fetch current team from FPL"
+                )
 
         current_picks = {p['element'] for p in my_team.get('picks', [])}
         # FPL's /my-team/ response carries the authoritative selling_price
@@ -756,36 +1043,7 @@ class FPLSubmissionClient:
             logger.info("No transfers needed (draft matches current FPL team)")
 
         # --- Step 3: Submit team selection ---
-        # Fix bench ordering: FPL requires GK at position 12
-        picks_for_api = []
-        bench_players = [p for p in draft_team if p['position'] > 11]
-        bench_gk = [p for p in bench_players if p['element_type'] == 1]
-        bench_outfield = [p for p in bench_players if p['element_type'] != 1]
-
-        for player in draft_team:
-            if player['position'] <= 11:
-                picks_for_api.append({
-                    'element': player['player_id'],
-                    'position': player['position'],
-                    'is_captain': bool(player['is_captain']),
-                    'is_vice_captain': bool(player['is_vice_captain']),
-                })
-
-        # Position 12 must be GK, 13-15 are outfield subs
-        if bench_gk:
-            picks_for_api.append({
-                'element': bench_gk[0]['player_id'],
-                'position': 12,
-                'is_captain': False,
-                'is_vice_captain': False,
-            })
-        for i, player in enumerate(bench_outfield):
-            picks_for_api.append({
-                'element': player['player_id'],
-                'position': 13 + i,
-                'is_captain': False,
-                'is_vice_captain': False,
-            })
+        picks_for_api = self._picks_from_draft(draft_team)
 
         # Team endpoint handles bboost/3xc chips only. WC/FH are
         # "transfer chips" activated via the /transfers/ endpoint's

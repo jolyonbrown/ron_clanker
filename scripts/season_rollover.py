@@ -93,13 +93,23 @@ def backup_live_db(db_path: Path) -> Path:
     return dest
 
 
-def migrate_history(db, season: str) -> int:
+def migrate_history(db, season: str, source_db: str = None) -> int:
     """Copy the closing season's per-GW data into the cross-season table,
     keyed by player_code. Idempotent: replaces any existing rows for the
-    season."""
-    db.execute_update(
-        "DELETE FROM historical_gameweek_data WHERE season_id = ?", (season,))
-    db.execute_update("""
+    season.
+
+    source_db: read pgh/players/fixtures/teams from this DB (the season
+    archive snapshot) instead of the live one — required once the live
+    bootstrap mirrors have been overwritten by the new season's renumbered
+    ids, because the join through players.id would attach wrong codes."""
+    src = 'src.' if source_db else ''
+    with db.get_connection() as con:
+        if source_db:
+            con.execute("ATTACH DATABASE ? AS src", (source_db,))
+        con.execute(
+            "DELETE FROM historical_gameweek_data WHERE season_id = ?",
+            (season,))
+        con.execute(f"""
         INSERT INTO historical_gameweek_data (
             season_id, player_code, gameweek, minutes, goals_scored,
             assists, clean_sheets, goals_conceded, own_goals,
@@ -125,25 +135,25 @@ def migrate_history(db, season: str) -> int:
                  THEN f.team_h_difficulty ELSE f.team_a_difficulty END,
             h.value, h.selected, h.transfers_in, h.transfers_out,
             h.fixture_id, f.kickoff_time
-        FROM player_gameweek_history h
-        JOIN players p ON p.id = h.player_id
-        LEFT JOIN fixtures f ON f.id = h.fixture_id
-        LEFT JOIN teams th ON th.id = f.team_h
-        LEFT JOIN teams ta ON ta.id = f.team_a
+        FROM {src}player_gameweek_history h
+        JOIN {src}players p ON p.id = h.player_id
+        LEFT JOIN {src}fixtures f ON f.id = h.fixture_id
+        LEFT JOIN {src}teams th ON th.id = f.team_h
+        LEFT JOIN {src}teams ta ON ta.id = f.team_a
     """, (season,))
-    rows = db.execute_query(
-        "SELECT COUNT(*) AS n FROM historical_gameweek_data "
-        "WHERE season_id = ?", (season,))
-    n = rows[0]['n']
+        n = con.execute(
+            "SELECT COUNT(*) AS n FROM historical_gameweek_data "
+            "WHERE season_id = ?", (season,)).fetchone()['n']
 
-    # Register the season (idempotent)
-    db.execute_update("""
+        # Register the season (idempotent)
+        con.execute("""
         INSERT OR REPLACE INTO seasons
             (id, name, start_year, end_year, total_gameweeks, is_current,
              data_source, import_completed_at)
         VALUES (?, ?, ?, ?, 38, 0, 'ron_clanker_live', CURRENT_TIMESTAMP)
     """, (season, season.replace('-', '/20'),
           int(season[:4]), int(season[:4]) + 1))
+        con.commit()
     return n
 
 
@@ -166,6 +176,10 @@ def main():
     ap.add_argument('--execute', action='store_true',
                     help='Actually do it (default is dry-run)')
     ap.add_argument('--db', default='data/ron_clanker.db')
+    ap.add_argument('--history-source', default=None,
+                    help='DB to read the closing season history from '
+                         '(the archive snapshot). Required if the live '
+                         'bootstrap mirrors already hold new-season ids.')
     args = ap.parse_args()
 
     print('=' * 68)
@@ -178,10 +192,18 @@ def main():
 
     db = Database(args.db)
     if not args.execute:
-        pgh = db.execute_query(
-            "SELECT COUNT(*) AS n FROM player_gameweek_history")[0]['n']
-        print(f'would migrate {pgh} player_gameweek_history rows into '
-              f'historical_gameweek_data as season {args.closing_season}')
+        src_label = args.history_source or f'{args.db} (live)'
+        if args.history_source:
+            import sqlite3 as _sq
+            pgh = _sq.connect(args.history_source).execute(
+                "SELECT COUNT(*) FROM player_gameweek_history"
+            ).fetchone()[0]
+        else:
+            pgh = db.execute_query(
+                "SELECT COUNT(*) AS n FROM player_gameweek_history")[0]['n']
+        print(f'would migrate {pgh} player_gameweek_history rows from '
+              f'{src_label} into historical_gameweek_data as season '
+              f'{args.closing_season}')
         print(f'would wipe {len(WIPE_TABLES)} tables:')
         for t in WIPE_TABLES:
             try:
@@ -195,7 +217,7 @@ def main():
     backup = backup_live_db(Path(args.db))
     print(f'✓ pre-rollover backup: {backup}')
 
-    migrated = migrate_history(db, args.closing_season)
+    migrated = migrate_history(db, args.closing_season, args.history_source)
     print(f'✓ migrated {migrated} rows into historical_gameweek_data '
           f'({args.closing_season})')
 

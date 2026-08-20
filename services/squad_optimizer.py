@@ -413,15 +413,49 @@ class SquadOptimizer:
         # Create the LP problem
         prob = pulp.LpProblem("FPL_Squad_Selection", pulp.LpMaximize)
 
-        # Decision variables: x[i] = 1 if player i is selected
+        # Decision variables: x[i] = 1 if player i is selected,
+        # s[i] = 1 if they start, c[i] = 1 if they wear the armband.
         player_vars = {}
+        starter_vars = {}
+        captain_vars = {}
         for i, p in enumerate(candidates):
             player_vars[i] = pulp.LpVariable(f"x_{p['id']}", cat='Binary')
+            starter_vars[i] = pulp.LpVariable(f"s_{p['id']}", cat='Binary')
+            captain_vars[i] = pulp.LpVariable(f"c_{p['id']}", cat='Binary')
 
-        # Objective: maximize total xP
+        # Objective: starters at full weight, bench at BENCH_WEIGHT, and
+        # the captain's xP counted twice. A flat sum over all 15 always
+        # spreads the budget across mid-priced players (only 11 play and
+        # nobody doubles), which is how the GW1 2026-27 build produced a
+        # premium-free squad. Starter/captain terms restore the true value
+        # of concentrating funds in the XI.
+        BENCH_WEIGHT = 0.15
         prob += pulp.lpSum(
-            candidates[i]['xP'] * player_vars[i] for i in range(len(candidates))
-        ), "Total_xP"
+            candidates[i]['xP'] * (
+                BENCH_WEIGHT * player_vars[i]
+                + (1 - BENCH_WEIGHT) * starter_vars[i]
+                + captain_vars[i]
+            )
+            for i in range(len(candidates))
+        ), "Weighted_xP"
+
+        # Starters must be selected; exactly 11 start; valid formation
+        # (1 GK, 3-5 DEF, 2-5 MID, 1-3 FWD); exactly 1 captain, who starts.
+        for i in range(len(candidates)):
+            prob += starter_vars[i] <= player_vars[i], f"StartSel_{i}"
+            prob += captain_vars[i] <= starter_vars[i], f"CapStart_{i}"
+        prob += pulp.lpSum(starter_vars.values()) == 11, "Starters_11"
+        prob += pulp.lpSum(captain_vars.values()) == 1, "One_Captain"
+        formation_bounds = {1: (1, 1), 2: (3, 5), 3: (2, 5), 4: (1, 3)}
+        for pos_id, (lo, hi) in formation_bounds.items():
+            pos_indices = [i for i, p in enumerate(candidates)
+                           if p['element_type'] == pos_id]
+            prob += pulp.lpSum(
+                starter_vars[i] for i in pos_indices
+            ) >= lo, f"StartMin_{POSITIONS[pos_id]}"
+            prob += pulp.lpSum(
+                starter_vars[i] for i in pos_indices
+            ) <= hi, f"StartMax_{POSITIONS[pos_id]}"
 
         # Constraint 1: Budget
         prob += pulp.lpSum(

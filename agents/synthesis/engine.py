@@ -137,6 +137,26 @@ class DecisionSynthesisEngine:
 
         logger.info(f"DecisionSynthesis: Running ML predictions for GW{gameweek}")
 
+        # Season cold start: no gameweek history yet (GW1 of a fresh
+        # season). The ML feature pipeline and the form fallback both
+        # feed off current-season data, so every prediction would come
+        # out ~0 and the optimizer would pick noise. Use last season's
+        # code-keyed history plus a price prior instead.
+        if self._season_cold_start():
+            logger.info(
+                "DecisionSynthesis: Season cold start detected — using "
+                "last-season history + price prior"
+            )
+            predictions = self._cold_start_predictions(gameweek)
+            try:
+                predictions = self.news_adjuster.adjust_predictions(
+                    predictions, gameweek)
+            except Exception as e:
+                logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
+            predictions = self._apply_dgw_multiplier(predictions, gameweek)
+            self._store_predictions(predictions, gameweek)
+            return predictions
+
         # Load trained models (auto-detect latest version)
         try:
             self.performance_predictor.load_models(version=None)  # Auto-detect latest
@@ -284,6 +304,101 @@ class DecisionSynthesisEngine:
             )
 
         return adjusted
+
+    def _season_cold_start(self) -> bool:
+        """True when the current season has produced no gameweek data yet."""
+        rows = self.db.execute_query(
+            "SELECT COUNT(*) AS n FROM player_gameweek_history")
+        return rows[0]['n'] == 0
+
+    def _cold_start_predictions(self, gameweek: int) -> Dict[int, float]:
+        """
+        GW1-of-a-fresh-season predictions, before any current-season data
+        exists.
+
+        Per player:
+          - with last-season PL history (joined via the stable players.code
+            into historical_gameweek_data): season points / 38, which bakes
+            in minutes share and availability, blended 70/30 with the price
+            prior below;
+          - without history (promoted-team players, new signings): a price
+            prior fitted per position on the players who DO have history —
+            FPL's new-season prices encode expected returns — shrunk by 0.85
+            for being unproven;
+          - scaled by chance_of_playing_next_round when FPL flags a doubt,
+            and by a mild GW fixture-difficulty factor.
+        """
+        latest = self.db.execute_query(
+            "SELECT MAX(season_id) AS s FROM historical_gameweek_data")
+        season = latest[0]['s'] if latest else None
+        hist = {}
+        if season:
+            for r in self.db.execute_query(
+                "SELECT player_code, SUM(total_points) AS pts "
+                "FROM historical_gameweek_data WHERE season_id = ? "
+                "GROUP BY player_code", (season,)
+            ):
+                hist[r['player_code']] = (r['pts'] or 0) / 38.0
+
+        players = self.db.execute_query("""
+            SELECT id, code, element_type, team_id, now_cost, status,
+                   chance_of_playing_next_round
+            FROM players WHERE status != 'u'
+        """)
+
+        # Fit xP ~ price per position on players with history, so the
+        # prior for history-less players is calibrated to this season's
+        # price scale rather than hand-tuned constants.
+        by_type: Dict[int, List] = {1: [], 2: [], 3: [], 4: []}
+        for p in players:
+            h = hist.get(p['code'])
+            if h is not None and h > 0:
+                by_type[p['element_type']].append((p['now_cost'] / 10.0, h))
+        price_fit = {}
+        for et, pairs in by_type.items():
+            if len(pairs) >= 10:
+                import numpy as np
+                xs = np.array([a for a, _ in pairs])
+                ys = np.array([b for _, b in pairs])
+                slope, intercept = np.polyfit(xs, ys, 1)
+                price_fit[et] = (float(slope), float(intercept))
+            else:
+                price_fit[et] = (0.6, -0.5)  # crude fallback
+
+        # Mild fixture-difficulty factor for the target GW
+        diff_factor = {1: 1.1, 2: 1.1, 3: 1.0, 4: 0.92, 5: 0.85}
+        team_diff = {}
+        for f in self.db.execute_query(
+            "SELECT team_h, team_a, team_h_difficulty, team_a_difficulty "
+            "FROM fixtures WHERE event = ?", (gameweek,)
+        ):
+            team_diff[f['team_h']] = f['team_h_difficulty']
+            team_diff[f['team_a']] = f['team_a_difficulty']
+
+        predictions = {}
+        n_hist = 0
+        for p in players:
+            price = p['now_cost'] / 10.0
+            slope, intercept = price_fit[p['element_type']]
+            prior = max(0.5, slope * price + intercept)
+            h = hist.get(p['code'])
+            if h is not None and h > 0:
+                xp = 0.7 * h + 0.3 * prior
+                n_hist += 1
+            else:
+                xp = 0.85 * prior
+            chance = p['chance_of_playing_next_round']
+            if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
+                xp *= max(0, min(100, chance)) / 100.0
+            xp *= diff_factor.get(team_diff.get(p['team_id']), 1.0)
+            predictions[p['id']] = round(max(0.0, xp), 3)
+
+        logger.info(
+            f"DecisionSynthesis: cold-start predictions for GW{gameweek} — "
+            f"{len(predictions)} players ({n_hist} with {season} history, "
+            f"{len(predictions) - n_hist} on price prior)"
+        )
+        return predictions
 
     def _fallback_predictions(self, gameweek: int) -> Dict[int, float]:
         """
