@@ -1,0 +1,19 @@
+{
+  "_source": "Researched 2026-08-21: Opta Analyst, Sky Sports, club announcements, Data Between The Lines 'The Promotion Effect' (attack x0.665, defence x1.465 on Championship per-game rates). Nine clubs with new permanent managers — record for an opening weekend. Dampen = shrink last season's team-strength deviation toward league average (system changed, prior less trustworthy). Tilts are deliberate small style nudges, att_tilt on goals-for rate, def_tilt on goals-against rate (>1 = leakier).",
+  "manager_changes": {
+    "LIV": {"dampen": 0.4, "att_tilt": 1.05, "def_tilt": 1.05, "_note": "Iraola ex-Bournemouth: relentless high press, vertical attack; champion's read: back the attack, not the defence"},
+    "CHE": {"dampen": 0.4, "att_tilt": 1.0, "def_tilt": 0.95, "_note": "Xabi Alonso: back-three possession control — tighter defence"},
+    "MCI": {"dampen": 0.3, "att_tilt": 1.0, "def_tilt": 1.0, "_note": "Maresca succeeds Guardiola: same school, most continuity of the nine"},
+    "NEW": {"dampen": 0.4, "att_tilt": 1.03, "def_tilt": 1.03, "_note": "Jaissle: front-footed vertical press, both boxes busier"},
+    "NFO": {"dampen": 0.4, "att_tilt": 1.05, "def_tilt": 1.02, "_note": "Glasner: 3-4-2-1 attacking wing-backs, rapid transitions"},
+    "CRY": {"dampen": 0.4, "att_tilt": 0.97, "def_tilt": 0.95, "_note": "Sage: compact, counter-attacking — more defensive than Glasner's Palace"},
+    "BOU": {"dampen": 0.3, "att_tilt": 1.0, "def_tilt": 1.0, "_note": "Rose: Red Bull gegenpress, stylistic continuity with Iraola"},
+    "FUL": {"dampen": 0.4, "att_tilt": 1.0, "def_tilt": 1.05, "_note": "Arbeloa: front-foot 4-3-3 but top-level inexperience"}
+  },
+  "promoted_teams": {
+    "COV": {"att": 1.26, "def": 1.60, "_note": "Champions by 11pts under Lampard; xG 1.90/gm (league best) x0.665; xGC 1.09 x1.465 — actual GA 0.98/gm overperformed xG"},
+    "IPS": {"att": 1.10, "def": 1.49, "_note": "2nd, 84pts; GF 1.74 x0.665 = 1.16 nudged down for style discontinuity (promoted under McKenna, start PL under O'Neil's pragmatic setup); GA 1.02 x1.465"},
+    "HUL": {"att": 1.01, "def": 2.10, "_note": "6th + playoff winners; GF 1.52 x0.665; GA 1.43 x1.465 — weakest of the three on paper"}
+  },
+  "promoted": {"att": 1.05, "def": 1.75}
+}

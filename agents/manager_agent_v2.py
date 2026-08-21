@@ -1266,13 +1266,14 @@ Captain: {captain['web_name']}
 
         # 1. Load current team
         current_team = self.db.get_actual_current_team()
-        if not current_team:
-            # Fresh season: no squad exists yet (entry ids reset every
-            # season). Build the initial 15 from scratch with the full
-            # £100m budget instead of failing.
+        if not current_team or gameweek == 1:
+            # Fresh season (no squad — entry ids reset every season) OR
+            # pre-first-deadline: until the GW1 deadline the squad is
+            # not locked and changes are unlimited and free, so any
+            # re-selection is a full £100m rebuild, not a 1-FT tweak.
             logger.info(
-                "Ron: No current team — fresh season detected. "
-                "Building initial squad from scratch."
+                "Ron: Fresh season / pre-first-deadline — full squad "
+                "build with £100m budget."
             )
             return await self._make_initial_squad_decision(gameweek)
 

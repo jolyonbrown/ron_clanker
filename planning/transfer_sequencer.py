@@ -77,8 +77,10 @@ class TransferSequencer:
 
         transfers_made = transfer_history[0]['transfer_count'] if transfer_history else 0
 
-        # FPL rules: Start with 1 FT, can bank to max of 2
-        # This is simplified - would need to track from previous GW
+        # FPL rules: +1 FT per GW, bankable to a max of 5 (since
+        # 2025-26). This helper is a simplified local estimate — the
+        # authoritative banked count comes from FreeTransferTracker
+        # (services/free_transfer_tracker.py), which reads the FPL API.
         free_transfers_remaining = max(0, 1 - transfers_made)
 
         return {
@@ -158,8 +160,10 @@ class TransferSequencer:
             else:
                 # No free transfers and nothing urgent - skip this GW
                 targets_this_gw = []
-                # Bank a transfer for next week (max 2)
-                free_transfers = min(2, free_transfers + 1)
+                # Bank a transfer for next week (max 5 since 2025-26 —
+                # banking 3-5 then executing a multi-transfer rotation
+                # is the "mini-wildcard" pattern)
+                free_transfers = min(5, free_transfers + 1)
                 continue
 
             # Execute transfers for this GW
@@ -204,11 +208,14 @@ class TransferSequencer:
                 total_hits += gw_hits
                 total_gain += gw_gain
 
-                # Reset free transfers for next GW
-                free_transfers = 1
+                # Next GW: unused FTs carry over (+1 per GW, max 5).
+                # The old `free_transfers = 1` reset silently discarded
+                # every unused banked transfer.
+                used = min(len(gw_transfers), free_transfers)
+                free_transfers = min(5, free_transfers - used + 1)
             else:
                 # No transfers, bank for next week
-                free_transfers = min(2, free_transfers + 1)
+                free_transfers = min(5, free_transfers + 1)
 
             # Stop if all targets completed
             if not sorted_targets:

@@ -128,6 +128,25 @@ class CaptainOptimizer:
 
             history = cursor.fetchall()
 
+            # Season cold start: no current-season rows yet, so the
+            # ceiling/variance features would all be zero and every
+            # candidate would look identically flat. Fall back to last
+            # season's per-GW points via the stable player code
+            # (historical_gameweek_data), using the final 10 GWs for a
+            # recency-flavoured ceiling estimate.
+            if not history:
+                cursor.execute("""
+                    SELECT h.total_points, h.minutes
+                    FROM historical_gameweek_data h
+                    JOIN players p ON p.code = h.player_code
+                    WHERE p.id = ?
+                      AND h.season_id = (
+                          SELECT MAX(season_id) FROM historical_gameweek_data)
+                    ORDER BY h.gameweek DESC
+                    LIMIT 10
+                """, (player_id,))
+                history = cursor.fetchall()
+
             # Get fixture info
             cursor.execute("""
                 SELECT

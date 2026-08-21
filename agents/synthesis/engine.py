@@ -145,9 +145,18 @@ class DecisionSynthesisEngine:
         if self._season_cold_start():
             logger.info(
                 "DecisionSynthesis: Season cold start detected — using "
-                "last-season history + price prior"
+                "component prior (fallback: pts/38 + price prior)"
             )
-            predictions = self._cold_start_predictions(gameweek)
+            try:
+                from ml.prediction.component_prior import ComponentColdStart
+                if not hasattr(self, '_component_prior'):
+                    self._component_prior = ComponentColdStart(self.db)
+                predictions = self._component_prior.predict_gameweek(gameweek)
+            except Exception as e:
+                logger.warning(
+                    f"DecisionSynthesis: component prior failed ({e}) — "
+                    f"falling back to pts/38 prior")
+                predictions = self._cold_start_predictions(gameweek)
             try:
                 predictions = self.news_adjuster.adjust_predictions(
                     predictions, gameweek)
@@ -503,18 +512,17 @@ class DecisionSynthesisEngine:
             return []
 
     def _store_predictions(self, predictions: Dict[int, float], gameweek: int):
-        """Store ML predictions to database."""
-        for player_id, xp in predictions.items():
-            try:
-                self.db.execute_update("""
-                    INSERT OR REPLACE INTO player_predictions
-                    (player_id, gameweek, predicted_points, model_version)
-                    VALUES (?, ?, ?, 'synthesis_v1')
-                """, (player_id, gameweek, xp))
-            except Exception as e:
-                logger.warning(f"DecisionSynthesis: Failed to store prediction for {player_id}: {e}")
-
-        logger.info(f"DecisionSynthesis: Stored {len(predictions)} predictions to database")
+        """Store ML predictions to database (single batched write —
+        one connection per row took >2 minutes per gameweek)."""
+        try:
+            self.db.execute_many("""
+                INSERT OR REPLACE INTO player_predictions
+                (player_id, gameweek, predicted_points, model_version)
+                VALUES (?, ?, ?, 'synthesis_v1')
+            """, [(pid, gameweek, xp) for pid, xp in predictions.items()])
+            logger.info(f"DecisionSynthesis: Stored {len(predictions)} predictions to database")
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: Failed to store predictions: {e}")
 
     def gather_intelligence(self, gameweek: int) -> Dict:
         """
