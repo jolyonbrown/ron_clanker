@@ -249,8 +249,14 @@ class ComponentColdStart:
         # --- per-start expected points ---
         pts = 1.0 + p60 * 1.0                                   # appearance
 
+        # Goals. Tail-bias shrink (audited on 2023-26 own data,
+        # ron_clanker-jnr1): players with tiny season xG convert well
+        # below the model rate (ratio ~0.6-0.9); high/mid volume is
+        # unbiased (0.98-1.05).
+        season_xg = float(h.get('expected_goals') or 0)
+        xg_shrink = 1.0 if season_xg >= 4 else (0.9 if season_xg >= 1 else 0.75)
         pts += float(h.get('expected_goals_per_90') or 0) \
-            * start_factor * att_ratio * GOAL_POINTS[et]        # goals
+            * start_factor * att_ratio * GOAL_POINTS[et] * xg_shrink
 
         pts += float(h.get('expected_assists_per_90') or 0) \
             * start_factor * att_ratio * 3 * ASSIST_CORRECTION  # assists

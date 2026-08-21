@@ -239,6 +239,11 @@ class SquadOptimizer:
             f"Total weighted xP: {total_xp:.1f} over {horizon} GWs. "
             f"Budget: £{total_cost:.1f}m / £{total_budget/10:.1f}m."
         )
+        near = getattr(self, 'last_near_misses', [])
+        if near:
+            reasoning += " Near misses: " + ", ".join(
+                f"{m['web_name']} ({m['margin_xp']:.1f} xP short)"
+                for m in near[:3]) + "."
 
         if verbose:
             self._print_squad(squad, aggregated_predictions, "WILDCARD SQUAD")
@@ -510,7 +515,55 @@ class SquadOptimizer:
                     print(f"  {pos_name}: {p['web_name']} ({p.get('team_name', '?')}) "
                           f"£{p['now_cost']/10:.1f}m, xP={p['xP']:.1f}")
 
+        self._report_near_misses(prob, candidates, player_vars, squad, verbose)
+
         return squad
+
+    def _report_near_misses(self, prob, candidates, player_vars, squad,
+                            verbose: bool):
+        """
+        LP-relaxation sensitivity: who JUST missed the squad and by how
+        much. Re-solves the problem with the selection vars relaxed to
+        [0,1]; an unselected player's reduced cost is roughly the xP he
+        was short by. Knife-edge picks (near-zero margin) deserve
+        tie-breaking by other signals rather than solver arbitrariness.
+        Stored on self.last_near_misses; announcement-friendly strings.
+        """
+        try:
+            relaxed = prob.copy()
+            for v in relaxed.variables():
+                if v.name.startswith(('x_', 's_', 'c_')):
+                    v.cat = pulp.LpContinuous
+                    v.lowBound, v.upBound = 0, 1
+            relaxed.solve(pulp.PULP_CBC_CMD(msg=0))
+            if relaxed.status != pulp.constants.LpStatusOptimal:
+                self.last_near_misses = []
+                return
+
+            selected_ids = {p['id'] for p in squad}
+            dj_by_name = {v.name: (v.dj or 0.0) for v in relaxed.variables()}
+            misses = []
+            for i, p in enumerate(candidates):
+                if p['id'] in selected_ids:
+                    continue
+                dj = abs(dj_by_name.get(f"x_{p['id']}", 0.0))
+                if dj < 1.0:  # within ~1 xP of making the squad
+                    misses.append({
+                        'web_name': p['web_name'],
+                        'team_name': p.get('team_name', '?'),
+                        'element_type': p['element_type'],
+                        'margin_xp': round(dj, 2),
+                    })
+            misses.sort(key=lambda m: m['margin_xp'])
+            self.last_near_misses = misses[:5]
+            if verbose and self.last_near_misses:
+                print("  Near misses (LP reduced cost, xP short of the squad):")
+                for m in self.last_near_misses:
+                    print(f"    {m['web_name']} ({m['team_name']}) "
+                          f"— {m['margin_xp']:.2f} xP short")
+        except Exception as e:
+            logger.debug(f"Near-miss sensitivity skipped: {e}")
+            self.last_near_misses = []
 
     def _optimize_squad_greedy(
         self,
