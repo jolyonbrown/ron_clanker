@@ -314,11 +314,20 @@ class DecisionSynthesisEngine:
 
         return adjusted
 
+    # Component prior stays in charge until the season has this many
+    # completed GWs. ML features (form sequences, rolling windows,
+    # calibration pairs) are data-starved below it — GW2 on one GW of
+    # history reproduces the silent-garbage regime the 2025-26 backtest
+    # flagged (GW15 constant-2.0 fallback). Handover ramp tracked in
+    # ron_clanker beads.
+    COLD_START_MIN_GWS = 6
+
     def _season_cold_start(self) -> bool:
-        """True when the current season has produced no gameweek data yet."""
+        """True while the current season lacks enough gameweek data for
+        the ML path to be trustworthy (not merely 'any data at all')."""
         rows = self.db.execute_query(
-            "SELECT COUNT(*) AS n FROM player_gameweek_history")
-        return rows[0]['n'] == 0
+            "SELECT COUNT(DISTINCT gameweek) AS n FROM player_gameweek_history")
+        return rows[0]['n'] < self.COLD_START_MIN_GWS
 
     def _cold_start_predictions(self, gameweek: int) -> Dict[int, float]:
         """
