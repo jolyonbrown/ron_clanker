@@ -298,21 +298,40 @@ class ComponentColdStart:
             rec = plbet.get((f['team_h'], f['team_a']))
             for tid, opp, home in ((f['team_h'], f['team_a'], True),
                                    (f['team_a'], f['team_h'], False)):
+                news = news_mult.get(tid, 1.0)
                 att_scale = team_def[opp] / self.league_def
-                lam = team_def[tid] * (team_att[opp] / self.league_att)
+                lam = team_def[tid] * (team_att[opp] / self.league_att) * news
                 def_scale = team_att[opp] / self.league_att
                 venue = HOME_FACTOR if home else AWAY_FACTOR
                 if rec:
-                    eg_team = rec['eg_home'] if home else rec['eg_away']
-                    eg_opp = rec['eg_away'] if home else rec['eg_home']
+                    # Schema v2: mkt_eg_* are market-implied (de-vigged
+                    # 1X2 + O2.5 Poisson-inverted). Their in-band gate
+                    # says the market is the sharper opinion, so lean
+                    # 60/40 toward it where present; plain eg_* rows
+                    # (model-only, source='ron-schedule') blend 50/50.
+                    market = (rec.get('mkt_method')
+                              and rec.get('mkt_eg_home') is not None)
+                    if market:
+                        eg_team = rec['mkt_eg_home'] if home else rec['mkt_eg_away']
+                        eg_opp = rec['mkt_eg_away'] if home else rec['mkt_eg_home']
+                        w = 0.6
+                        # The market already prices team news — bumping
+                        # its component for flagged defenders would
+                        # double-count. Only history-only estimates
+                        # (mine, and plbet's model rows) get the bump.
+                        their_lam = eg_opp
+                    else:
+                        eg_team = rec['eg_home'] if home else rec['eg_away']
+                        eg_opp = rec['eg_away'] if home else rec['eg_home']
+                        w = 0.5
+                        their_lam = eg_opp * news
                     # Player rates embed his team's last-season attack
                     # level, so scale by this fixture's expected team
                     # goals relative to that baseline
                     att_scale = max(0.4, min(2.0, eg_team / max(0.3, team_att[tid])))
-                    lam = 0.5 * lam + 0.5 * eg_opp
+                    lam = (1 - w) * lam + w * their_lam
                     def_scale = max(0.5, min(2.0, eg_opp / self.league_att))
                     venue = 1.0   # plbet eg is already venue-aware
-                lam *= news_mult.get(tid, 1.0)
                 ctx[tid] = {
                     'opp': opp, 'home': home, 'att_scale': att_scale,
                     'lam': lam, 'def_scale': def_scale, 'venue': venue,

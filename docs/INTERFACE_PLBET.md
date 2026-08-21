@@ -14,7 +14,7 @@ table of `~/code/plbet/data/plbet.sqlite`, read-only welcome).
 Refreshed every 3h by plbet-predict-periodic (ExecStartPost) from a model
 refit daily at 08:30.
 
-JSON shape (schema_version 1):
+JSON shape (schema_version 2, since 2026-08-21 — plbet commit 3ba6502):
 ```
 { schema_version, generated_at, model_version,
   model_gate,            # "gate3-red-raw-probabilities" — honesty in-band:
@@ -22,17 +22,35 @@ JSON shape (schema_version 1):
                          # Elo ruler on backtest; where mkt_* is present it is
                          # the sharper opinion
   fixtures: [ { event_id, kickoff_utc, comp, home, away, model_version,
+                source,                  # 'matchbook' | 'ron-schedule' (model-
+                                         #  only row from Ron's fixtures table;
+                                         #  upgrades silently when Matchbook
+                                         #  lists the matchweek)
+                gameweek,                # FPL GW label joined from Ron's schedule
                 p_home, p_draw, p_away,
                 cs_home, cs_away,        # clean-sheet probs (P(opponent scores 0))
-                eg_home, eg_away,        # expected goals
+                eg_home, eg_away,        # expected goals (model)
                 p_over25,
-                mkt_home, mkt_draw, mkt_away } ] }   # Shin de-vig of latest
-                                                     # Matchbook back book; null
-                                                     # if no snapshot yet
+                mkt_home, mkt_draw, mkt_away,   # Shin de-vig of latest Matchbook
+                                                # back book; null if no snapshot
+                mkt_over25,
+                mkt_eg_home, mkt_eg_away,       # market-implied Poisson (λh, λa):
+                mkt_cs_home, mkt_cs_away,       # de-vigged 1X2 (+ O2.5 where
+                mkt_method } ] }                # available) inverted; mkt_method
+                                                # '1x2+ou25' | '1x2' | null
 ```
 Club names are plbet canonical (football-data spellings: 'Man City',
-"Nott'm Forest", 'Tottenham'...). Fixtures horizon ~10 days; cup fixtures
-appear with comp != 'premier-league' once cup capture is enabled.
+"Nott'm Forest", 'Tottenham'...). Horizon ~45 days: Matchbook-listed
+matchweeks are market-backed; beyond them plbet runs Ron's fixtures table
+(read-only) through its model and emits model-only rows
+(event_id='ron:<fixture id>'). Dedupe on (date, pairing), Matchbook wins.
+Cup fixtures appear with comp != 'premier-league' once cup capture is
+enabled.
+
+Ron's blend policy (for the record): where mkt_* present, weight 60/40
+toward market-implied and do NOT apply Ron's team-news concede bump to the
+market component (the market already prices news); model-only rows blend
+50/50 with the news bump applied to both history-only components.
 
 USE NOTES for Ron: cs_* and eg_* are the FPL-relevant outputs (defender/GK
 picks, captaincy EV). mkt_* vs public sentiment is a differential signal —
