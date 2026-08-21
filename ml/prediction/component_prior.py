@@ -49,6 +49,23 @@ AWAY_FACTOR = 0.95
 
 MIN_MINUTES = 500    # below this, per-90 rates are noise → price prior
 
+# plbet match-model export (docs/INTERFACE_PLBET.md): per-fixture
+# expected goals and clean-sheet probabilities from Jolyon's betting
+# campaign, refreshed every 3h, ~10-day horizon. Blended 50/50 into the
+# concede rate and used to scale attack — two independent history-based
+# estimators average out each other's noise, and plbet's is a properly
+# fitted match model where mine is a last-season table.
+PLBET_EXPORT = Path('/home/jolyon/code/plbet/data/export/fpl_predictions.json')
+
+# FPL name → plbet (football-data) canonical name, where they differ
+PLBET_NAME_MAP = {
+    'Coventry City': 'Coventry',
+    'Hull City': 'Hull',
+    'Ipswich Town': 'Ipswich',
+    'Man Utd': 'Man United',
+    'Spurs': 'Tottenham',
+}
+
 
 def _poisson_cdf(k: int, lam: float) -> float:
     """P(X <= k) for X ~ Poisson(lam)."""
@@ -179,13 +196,9 @@ class ComponentColdStart:
                 dfn *= chg.get('def_tilt', 1.0)
             team_att[tid], team_def[tid] = att, dfn
 
-        # Fixture map for the target GW: team -> (opponent, is_home)
-        fixture_of = {}
-        for f in self.db.execute_query(
-                "SELECT team_h, team_a FROM fixtures WHERE event = ?",
-                (gameweek,)):
-            fixture_of[f['team_h']] = (f['team_a'], True)
-            fixture_of[f['team_a']] = (f['team_h'], False)
+        # Per-team fixture context (opponent, venue, attack scaling,
+        # fixture-adjusted concede rate; plbet blend + team-news bump)
+        fixture_of = self._fixture_context(gameweek, teams, team_att, team_def)
 
         players = self.db.execute_query("""
             SELECT id, code, web_name, element_type, team_id, now_cost,
@@ -200,23 +213,23 @@ class ComponentColdStart:
         needs_prior = []       # players falling back to the price fit
 
         for p in players:
-            fx = fixture_of.get(p['team_id'])
-            if fx is None:
+            fc = fixture_of.get(p['team_id'])
+            if fc is None:
                 predictions[p['id']] = 0.0     # blank GW
                 continue
             h = self.hist.get(p['code'])
             if h and h.get('minutes', 0) >= MIN_MINUTES and h.get('starts', 0) > 0:
-                xp = self._component_xp(p, h, fx, team_att, team_def)
+                xp = self._component_xp(p, h, fc)
                 modeled.append((p, xp))
             else:
-                needs_prior.append((p, fx))
+                needs_prior.append((p, fc))
 
         # Price prior for the rest, fitted per position on the players
         # the component model just scored (self-calibrating to this
         # season's price scale).
         fits = self._fit_price_curves(modeled)
-        for p, fx in needs_prior:
-            xp = self._price_prior_xp(p, fx, fits, team_att, team_def)
+        for p, fc in needs_prior:
+            xp = self._price_prior_xp(p, fc, fits)
             predictions[p['id']] = xp
         for p, xp in modeled:
             predictions[p['id']] = xp
@@ -227,12 +240,90 @@ class ComponentColdStart:
         return {pid: round(v, 3) for pid, v in predictions.items()}
 
     # ------------------------------------------------------------------
-    def _component_xp(self, p, h, fx, team_att, team_def) -> float:
-        opp_id, is_home = fx
-        et = p['element_type']
+    def _load_plbet_fixtures(self, teams) -> Dict[tuple, Dict]:
+        """plbet export records keyed by (home_team_id, away_team_id).
+        Missing/stale/unreadable export → empty dict (fail open)."""
+        if not PLBET_EXPORT.exists():
+            return {}
+        try:
+            data = json.loads(PLBET_EXPORT.read_text())
+            name_to_id = {}
+            for tid, t in teams.items():
+                name_to_id[PLBET_NAME_MAP.get(t['name'], t['name'])] = tid
+            out = {}
+            for f in data.get('fixtures', []):
+                if f.get('comp') not in (None, 'premier-league'):
+                    continue
+                h = name_to_id.get(f['home'])
+                a = name_to_id.get(f['away'])
+                if h and a:
+                    out[(h, a)] = f
+            logger.info(f"ComponentColdStart: plbet export loaded — "
+                        f"{len(out)} PL fixtures mapped "
+                        f"(generated {data.get('generated_at')})")
+            return out
+        except Exception as e:
+            logger.warning(f"ComponentColdStart: plbet export unreadable: {e}")
+            return {}
 
-        att_ratio = team_def[opp_id] / self.league_def   # opponent leakiness
-        def_ratio = team_att[opp_id] / self.league_att   # opponent threat
+    def _defence_news_multiplier(self) -> Dict[int, float]:
+        """Team concede-rate bump when regular defenders/GKs (2000+
+        archive minutes) are flagged out — the team-news signal both
+        our last-season table and plbet's history-only model are blind
+        to. +7% per missing regular, capped +20%. (GW1 case: Saliba +
+        Timber out → Arsenal λ ×1.14.)"""
+        rows = self.db.execute_query("""
+            SELECT team_id, code FROM players
+            WHERE element_type IN (1, 2)
+              AND (status IN ('i', 's', 'n')
+                   OR (chance_of_playing_next_round IS NOT NULL
+                       AND chance_of_playing_next_round < 50))
+        """)
+        counts: Dict[int, int] = defaultdict(int)
+        for r in rows:
+            h = self.hist.get(r['code'])
+            if h and h.get('minutes', 0) >= 2000:
+                counts[r['team_id']] += 1
+        return {tid: min(1.20, 1.0 + 0.07 * n) for tid, n in counts.items()}
+
+    def _fixture_context(self, gameweek, teams, team_att, team_def) -> Dict[int, Dict]:
+        """Per-team context for the GW: opponent, venue, attack scale,
+        fixture-adjusted concede rate (λ), save/bonus scale."""
+        plbet = self._load_plbet_fixtures(teams)
+        news_mult = self._defence_news_multiplier()
+        ctx: Dict[int, Dict] = {}
+        for f in self.db.execute_query(
+                "SELECT team_h, team_a FROM fixtures WHERE event = ?",
+                (gameweek,)):
+            rec = plbet.get((f['team_h'], f['team_a']))
+            for tid, opp, home in ((f['team_h'], f['team_a'], True),
+                                   (f['team_a'], f['team_h'], False)):
+                att_scale = team_def[opp] / self.league_def
+                lam = team_def[tid] * (team_att[opp] / self.league_att)
+                def_scale = team_att[opp] / self.league_att
+                venue = HOME_FACTOR if home else AWAY_FACTOR
+                if rec:
+                    eg_team = rec['eg_home'] if home else rec['eg_away']
+                    eg_opp = rec['eg_away'] if home else rec['eg_home']
+                    # Player rates embed his team's last-season attack
+                    # level, so scale by this fixture's expected team
+                    # goals relative to that baseline
+                    att_scale = max(0.4, min(2.0, eg_team / max(0.3, team_att[tid])))
+                    lam = 0.5 * lam + 0.5 * eg_opp
+                    def_scale = max(0.5, min(2.0, eg_opp / self.league_att))
+                    venue = 1.0   # plbet eg is already venue-aware
+                lam *= news_mult.get(tid, 1.0)
+                ctx[tid] = {
+                    'opp': opp, 'home': home, 'att_scale': att_scale,
+                    'lam': lam, 'def_scale': def_scale, 'venue': venue,
+                }
+        return ctx
+
+    # ------------------------------------------------------------------
+    def _component_xp(self, p, h, fc) -> float:
+        et = p['element_type']
+        att_ratio = fc['att_scale']
+        def_ratio = fc['def_scale']
 
         starts = h['starts']
         minutes = h['minutes']
@@ -261,7 +352,7 @@ class ComponentColdStart:
         pts += float(h.get('expected_assists_per_90') or 0) \
             * start_factor * att_ratio * 3 * ASSIST_CORRECTION  # assists
 
-        lam_concede = team_def[p['team_id']] * def_ratio
+        lam_concede = fc['lam']
         p_cs = math.exp(-lam_concede)
         pts += p_cs * p60 * CS_POINTS[et]                       # clean sheet
 
@@ -294,7 +385,7 @@ class ComponentColdStart:
         # --- blend start and bench-cameo scenarios ---
         xp = p_start * pts + (1 - p_start) * 0.5 * 1.2
 
-        xp *= HOME_FACTOR if is_home else AWAY_FACTOR
+        xp *= fc['venue']
 
         chance = p['chance_of_playing_next_round']
         if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
@@ -340,27 +431,25 @@ class ComponentColdStart:
                 fits[et] = (0.6, -0.5)
         return fits
 
-    def _price_prior_xp(self, p, fx, fits, team_att, team_def) -> float:
-        opp_id, is_home = fx
+    def _price_prior_xp(self, p, fc, fits) -> float:
         et = p['element_type']
         slope, intercept = fits[et]
         xp = max(0.5, slope * (p['now_cost'] / 10.0) + intercept)
         xp *= 0.85    # unproven-in-PL discount
 
-        # Team context: defenders/GKs ride their team's defence,
-        # attackers their team's attack, both scaled to the fixture.
-        att_ratio = team_def[opp_id] / self.league_def
-        def_ratio = team_att[opp_id] / self.league_att
+        # Team context: defenders/GKs ride their team's fixture-adjusted
+        # concede rate, attackers the fixture attack scale (both already
+        # carry the plbet blend and team-news bump via the context).
         if et in (1, 2):
-            lam = team_def[p['team_id']] * def_ratio
-            team_factor = 0.6 + 0.4 * (math.exp(-lam) / math.exp(-self.league_def))
+            team_factor = 0.6 + 0.4 * (math.exp(-fc['lam'])
+                                       / math.exp(-self.league_def))
         else:
-            team_factor = 0.6 + 0.4 * (team_att[p['team_id']] / self.league_att) * att_ratio
+            team_factor = 0.6 + 0.4 * fc['att_scale']
         xp *= max(0.5, min(1.5, team_factor))
 
         xp += self._set_piece_bonus(p, self.hist.get(p['code']))
 
-        xp *= HOME_FACTOR if is_home else AWAY_FACTOR
+        xp *= fc['venue']
 
         chance = p['chance_of_playing_next_round']
         if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
