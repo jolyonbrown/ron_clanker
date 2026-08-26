@@ -601,8 +601,8 @@ class Database:
         query = """
             INSERT INTO fixtures
             (id, code, event, team_h, team_a, team_h_difficulty, team_a_difficulty,
-             kickoff_time, started, finished)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             kickoff_time, started, finished, team_h_score, team_a_score)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 event = excluded.event,
                 kickoff_time = excluded.kickoff_time,
@@ -618,7 +618,8 @@ class Database:
             fixture_data.get('team_h'), fixture_data.get('team_a'),
             fixture_data.get('team_h_difficulty'), fixture_data.get('team_a_difficulty'),
             fixture_data.get('kickoff_time'), fixture_data.get('started', False),
-            fixture_data.get('finished', False)
+            fixture_data.get('finished', False),
+            fixture_data.get('team_h_score'), fixture_data.get('team_a_score')
         )
         return self.execute_update(query, params)
 
