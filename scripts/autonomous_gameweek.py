@@ -351,6 +351,24 @@ async def run_pipeline(args):
     print("=" * 70)
 
     logger.info(f"Autonomous pipeline complete for GW{gameweek} in {duration:.1f}s")
+
+    # Completion marker: the pipeline runs as a TRANSIENT timer unit that
+    # vanishes after firing, so the deadline scheduler cannot tell "timer
+    # gone because it ran" from "timer lost to a reboot". Without this
+    # marker it re-fires the whole pipeline every 2h check until the
+    # deadline (observed GW2 2026-27). Written on SUCCESS only — a
+    # crashed run should be retried.
+    if not args.dry_run:
+        try:
+            import json
+            marker = project_root / 'data' / f'.pipeline_complete_gw{gameweek}.json'
+            marker.write_text(json.dumps({
+                'gameweek': gameweek,
+                'completed_at': datetime.now(timezone.utc).isoformat(),
+                'result': result.message,
+            }, indent=2))
+        except Exception as e:
+            logger.warning(f"Could not write completion marker: {e}")
     return 0
 
 

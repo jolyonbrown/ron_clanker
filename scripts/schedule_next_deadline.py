@@ -263,6 +263,28 @@ def schedule_deadline(hours_before: float = 6.0, check_only: bool = False) -> in
     if check_only:
         return 0
 
+    # Did the pipeline already COMPLETE for this deadline? The transient
+    # timer unit vanishes after firing, so unit-liveness checks cannot
+    # tell "ran to completion" from "lost to a reboot" — that ambiguity
+    # re-fired the GW2 pipeline on every 2h check (28 Aug 2026). The
+    # pipeline writes this marker on success; the deadline-window check
+    # keeps a stale marker from a previous season's same-numbered GW
+    # from suppressing a genuine run.
+    marker_file = project_root / 'data' / f'.pipeline_complete_gw{gw}.json'
+    if marker_file.exists():
+        try:
+            marker = json.loads(marker_file.read_text())
+            completed_at = datetime.fromisoformat(marker['completed_at'])
+            if deadline_dt - timedelta(days=14) < completed_at < deadline_dt:
+                print(f"\nGW{gw} pipeline already completed at "
+                      f"{marker['completed_at']} — nothing to do")
+                logger.info(
+                    f"GW{gw} pipeline already completed "
+                    f"({marker['completed_at']}); skipping")
+                return 0
+        except Exception as e:
+            logger.warning(f"Unreadable completion marker {marker_file}: {e}")
+
     # Check if already scheduled — but never trust the state file alone.
     # The pipeline runs as a TRANSIENT systemd unit, which does not
     # survive a reboot, while this JSON marker does. That divergence
@@ -294,17 +316,36 @@ def schedule_deadline(hours_before: float = 6.0, check_only: bool = False) -> in
             print("Running pipeline immediately...")
 
             log_file = project_root / 'logs' / f'autonomous_gw{gw}_immediate.log'
-            cmd = [
-                str(PYTHON_PATH), str(PIPELINE_SCRIPT),
-                '--gameweek', str(gw),
-            ]
-            # Run in background
-            subprocess.Popen(
-                cmd,
-                stdout=open(log_file, 'w'),
-                stderr=subprocess.STDOUT,
-                cwd=str(project_root),
+            # Detached transient unit, NOT Popen: this scheduler runs as a
+            # systemd oneshot, and a bare child is killed with the parent
+            # cgroup the moment the oneshot finishes (observed 28 Aug
+            # 2026: 0-byte log, pipeline never ran).
+            unit_name = f'ron-gw{gw}-pipeline-now'
+            subprocess.run(
+                ['systemctl', '--user', 'reset-failed', f'{unit_name}.service'],
+                capture_output=True, text=True,
             )
+            spawn = subprocess.run(
+                [
+                    'systemd-run', '--user', '--collect',
+                    '--unit', unit_name,
+                    '--description',
+                    f'Ron Clanker autonomous pipeline GW{gw} (immediate)',
+                    '/bin/bash', '-c',
+                    (
+                        f'cd {project_root} && '
+                        f'{PYTHON_PATH} {PIPELINE_SCRIPT} --gameweek {gw} '
+                        f'>> {log_file} 2>&1'
+                    ),
+                ],
+                capture_output=True, text=True,
+            )
+            if spawn.returncode != 0:
+                print(f"Failed to start pipeline: {spawn.stderr.strip()}")
+                logger.error(
+                    f"systemd-run immediate start failed for GW{gw}: "
+                    f"{spawn.stderr.strip()}")
+                return 1
 
             save_scheduler_state({
                 'gameweek': gw,
