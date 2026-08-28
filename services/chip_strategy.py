@@ -335,7 +335,13 @@ class ChipStrategyService:
         Future GWs get a DGW-share bonus: the bench can be steered toward
         doublers by the time a double gameweek arrives, so its static xP
         understates what a held Bench Boost is worth there."""
-        bench_ids = [p['id'] for p in squad if p.get('is_bench')]
+        # Bench is marked either explicitly (is_bench) or by squad slot
+        # (manager_agent_v2 passes position 12-15 for the bench). An empty
+        # result must yield a zero-EV plan — _predictions_for_gw treats
+        # None as "all players", and an unmarked bench once produced a
+        # BB EV of 1044 (the whole league's xP summed).
+        bench_ids = [p['id'] for p in squad
+                     if p.get('is_bench') or p.get('position', 0) > 11]
         # Evaluate each GW in the window
         ev_by_gw: Dict[int, float] = {}
         for gw in window:
@@ -585,10 +591,17 @@ class ChipStrategyService:
         gws_remaining = status.definition.stop_event - current_gw + 1
         forced = chips_available >= gws_remaining and gws_remaining > 0
 
-        # Deadline-pressure ratio: as GWs run out, the premium we demand
-        # for waiting shrinks.
-        urgency_ratio = chips_available / max(gws_remaining, 1)
-        keep_threshold = max(0.7, 1.0 - 0.3 * urgency_ratio)
+        # Playing now must BEAT the best visible future by a premium,
+        # not merely match it: the prediction horizon (~6 GWs) is far
+        # shorter than a chip window (up to 19 GWs), so "no better
+        # future visible" says nothing about the unseen weeks. Near-flat
+        # EVs must hold; a genuine spike (DGW, standout fixture) still
+        # clears. The premium decays as expiry approaches and the forced
+        # path handles the endgame. (The old formula capped the threshold
+        # at 1.0, which burned TC in GW2 of 2026-27 on cold-start flat
+        # predictions — parity with a 6-GW window always cleared it.)
+        premium = 0.3 * min(1.0, (gws_remaining - 1) / 10.0)
+        keep_threshold = 1.0 + premium
 
         play_now = False
         reason_bits: List[str] = []
@@ -612,12 +625,20 @@ class ChipStrategyService:
         elif ev_now <= 0:
             play_now = False
             reason_bits.append("No positive EV this GW")
+        elif best_future_ev <= 0:
+            # No future GW has any EV visibility (predictions missing or
+            # zero). ev_now >= 0 * threshold would fire unconditionally —
+            # never burn a chip blind on a data gap.
+            play_now = False
+            reason_bits.append(
+                "Hold: no future EV visibility — refusing to play a chip "
+                "against an empty comparison"
+            )
         elif ev_now >= best_future_ev * keep_threshold:
             play_now = True
             reason_bits.append(
-                f"EV {ev_now:.1f} ≥ {keep_threshold:.0%} of best future "
+                f"EV {ev_now:.1f} ≥ {keep_threshold:.2f}× best visible future "
                 f"(GW{best_future_gw}: {best_future_ev:.1f})"
-                if best_future_gw else f"EV {ev_now:.1f}, no better future GW"
             )
         else:
             play_now = False
@@ -747,8 +768,12 @@ class ChipStrategyService:
     def _predictions_for_gw(
         self, gameweek: int, player_ids: Optional[List[int]]
     ) -> Dict[int, float]:
-        """Load predicted_points for the given gameweek. None = all players."""
+        """Load predicted_points for the given gameweek. None = all players.
+        An EMPTY list means "no players" and returns {} — it must never
+        widen to the all-players query."""
         if not self.db:
+            return {}
+        if player_ids is not None and not player_ids:
             return {}
         try:
             if player_ids:
