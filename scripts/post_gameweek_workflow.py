@@ -319,6 +319,27 @@ Examples:
             print("⚠️  Performance review had issues")
             if args.verbose:
                 print(output[-500:] if len(output) > 500 else output)
+
+        # Component calibration (ron_clanker-7u6u): per-category
+        # predicted-vs-actual for the cold-start prior. Advisory —
+        # never blocks the workflow.
+        success, output = run_script(
+            'component_calibration.py',
+            args=['--gameweek', str(gameweek)],
+            description='Component calibration'
+        )
+        if success:
+            print("✅ Component calibration recorded")
+            in_table = False
+            for line in output.split('\n'):
+                if 'COMPONENT CALIBRATION' in line:
+                    in_table = True
+                if in_table and 'by position' in line:
+                    break
+                if in_table and line.strip():
+                    print(f"   {line}")
+        else:
+            print("⚠️  Component calibration had issues (non-fatal)")
     else:
         print("\n⏭️  Skipping performance review (--skip-review)")
 

@@ -49,6 +49,22 @@ AWAY_FACTOR = 0.95
 
 MIN_MINUTES = 500    # below this, per-90 rates are noise → price prior
 
+# --- Early-season handover ramp (ron_clanker-ptwr part 1) ---
+# This season's observed rates blend into the archive rates as exposure
+# accrues, with exposure-based shrinkage: w = exposure / (exposure + K).
+# K is the prior strength — the amount of current-season evidence at
+# which archive and current carry equal weight. 450 minutes ≈ 5 full
+# matches, matching the bead's w=min(1, gws/10) intent (50/50 at GW5
+# for an ever-present) but per-player: a January signing's blend tracks
+# HIS minutes, not the calendar.
+BLEND_PRIOR_MINUTES = 450   # per-90 rates (xG, xA, defcon, saves)
+BLEND_PRIOR_STARTS = 5      # per-start rates (bonus, yellows)
+BLEND_PRIOR_GAMES = 5       # start probability (per team fixture)
+TEAM_BLEND_PRIOR_GAMES = 6  # team GF/GA per game
+# A player with no usable archive record needs this many current-season
+# minutes before his observed rates beat the price prior at all.
+CURRENT_MIN_MINUTES = 180
+
 # plbet match-model export (docs/INTERFACE_PLBET.md): per-fixture
 # expected goals and clean-sheet probabilities from Jolyon's betting
 # campaign, refreshed every 3h, ~10-day horizon. Blended 50/50 into the
@@ -164,6 +180,164 @@ class ComponentColdStart:
         }
 
     # ------------------------------------------------------------------
+    # Current-season observations (ptwr part 1)
+    # ------------------------------------------------------------------
+
+    def _load_current_rates(self, before_gw: int) -> Dict[int, Dict]:
+        """This season's per-player aggregates from completed GWs before
+        `before_gw`, keyed by player_id. pgh rows are per FIXTURE (DGWs
+        give two rows), so 'starts' is a >=60-minute proxy — the FBref
+        collector (ron_clanker-7q90) will replace it with real lineups.
+        defensive_contribution_points holds the raw ACTION COUNT, not
+        the awarded points."""
+        rows = self.db.execute_query("""
+            SELECT h.player_id,
+                   COUNT(*)                              AS apps,
+                   SUM(h.minutes)                        AS minutes,
+                   SUM(h.minutes >= 60)                  AS starts,
+                   SUM(CASE WHEN h.minutes >= 60 THEN h.minutes ELSE 0 END)
+                                                         AS start_minutes,
+                   SUM(h.expected_goals)                 AS xg,
+                   SUM(h.expected_assists)               AS xa,
+                   SUM(h.tackles + h.clearances_blocks_interceptions
+                       + CASE WHEN p.element_type IN (3, 4)
+                              THEN h.recoveries ELSE 0 END)
+                                                         AS dc_actions,
+                   SUM(h.saves)                          AS saves,
+                   SUM(h.bonus)                          AS bonus,
+                   SUM(h.yellow_cards)                   AS yellows
+            FROM player_gameweek_history h
+            JOIN players p ON p.id = h.player_id
+            WHERE h.gameweek < ? AND h.minutes > 0
+            GROUP BY h.player_id
+        """, (before_gw,))
+        return {r['player_id']: dict(r) for r in rows}
+
+    def _current_team_rates(self, before_gw: int) -> Dict[int, Dict]:
+        """This season's observed GF/GA per game by team_id."""
+        gf, ga, n = defaultdict(float), defaultdict(float), defaultdict(int)
+        for f in self.db.execute_query("""
+                SELECT team_h, team_a, team_h_score, team_a_score
+                FROM fixtures
+                WHERE finished = 1 AND team_h_score IS NOT NULL
+                  AND event < ?""", (before_gw,)):
+            h, a = f['team_h'], f['team_a']
+            gf[h] += f['team_h_score']; ga[h] += f['team_a_score']
+            gf[a] += f['team_a_score']; ga[a] += f['team_h_score']
+            n[h] += 1; n[a] += 1
+        return {tid: {'gf': gf[tid] / n[tid], 'ga': ga[tid] / n[tid],
+                      'games': n[tid]} for tid in n}
+
+    def _effective_history(self, p, cur: Optional[Dict],
+                           team_games: int) -> Optional[Dict]:
+        """The per-player rate set the component math consumes, with
+        this season's observations blended in.
+
+        Returns a dict carrying the archive fields _component_xp reads
+        plus precomputed role parameters (_p_start, _mps, _bonus_ps,
+        _yellows_ps) and '_w_current' for the breakdown. None = no
+        usable evidence either season → price prior.
+        """
+        h = self.hist.get(p['code'])
+        archive_ok = bool(h and h.get('minutes', 0) >= MIN_MINUTES
+                          and h.get('starts', 0) > 0)
+        cur_ok = bool(cur and cur['minutes'] >= CURRENT_MIN_MINUTES
+                      and cur['starts'] > 0)
+
+        # Archive role parameters (the pre-ramp formulas, unchanged)
+        if archive_ok:
+            a_starts, a_minutes = h['starts'], h['minutes']
+            a_mps = min(90.0, a_minutes / a_starts)
+            a_p_start = min(0.95, a_starts / 38.0)
+            # Nailed-when-fit heuristic: heavy minutes per start with a
+            # real sample means absences were fitness/mid-season
+            # arrival, not selection.
+            if a_mps >= 80 and a_starts >= 10:
+                a_p_start = max(a_p_start, 0.75)
+
+        # Current-season role parameters
+        if cur and cur['starts'] > 0:
+            c_mps = min(90.0, cur['start_minutes'] / cur['starts'])
+            c_p_start = min(0.95, cur['starts'] / max(1, team_games))
+        elif cur:
+            c_mps, c_p_start = 0.0, 0.0
+
+        def per90(total, minutes):
+            return (total or 0) / minutes * 90.0 if minutes else 0.0
+
+        if archive_ok and cur:
+            w_m = cur['minutes'] / (cur['minutes'] + BLEND_PRIOR_MINUTES)
+            w_s = cur['starts'] / (cur['starts'] + BLEND_PRIOR_STARTS)
+            w_g = team_games / (team_games + BLEND_PRIOR_GAMES)
+            eff = dict(h)
+            eff['expected_goals_per_90'] = (
+                (1 - w_m) * float(h.get('expected_goals_per_90') or 0)
+                + w_m * per90(cur['xg'], cur['minutes']))
+            eff['expected_assists_per_90'] = (
+                (1 - w_m) * float(h.get('expected_assists_per_90') or 0)
+                + w_m * per90(cur['xa'], cur['minutes']))
+            eff['defensive_contribution_per_90'] = (
+                (1 - w_m) * float(h.get('defensive_contribution_per_90') or 0)
+                + w_m * per90(cur['dc_actions'], cur['minutes']))
+            eff['saves_per_90'] = (
+                (1 - w_m) * float(h.get('saves_per_90') or 0)
+                + w_m * per90(cur['saves'], cur['minutes']))
+            # Volume evidence for the low-xG shrink accumulates
+            eff['expected_goals'] = (float(h.get('expected_goals') or 0)
+                                     + float(cur['xg'] or 0))
+            eff['_p_start'] = ((1 - w_g) * a_p_start
+                               + w_g * (cur['starts'] / max(1, team_games)))
+            eff['_mps'] = ((1 - w_s) * a_mps + w_s * c_mps
+                           if cur['starts'] > 0 else a_mps)
+            eff['_bonus_ps'] = ((1 - w_s) * (h.get('bonus') or 0) / a_starts
+                                + (w_s * cur['bonus'] / cur['starts']
+                                   if cur['starts'] > 0 else 0))
+            eff['_yellows_ps'] = ((1 - w_s) * (h.get('yellow_cards') or 0) / a_starts
+                                  + (w_s * cur['yellows'] / cur['starts']
+                                     if cur['starts'] > 0 else 0))
+            eff['_w_current'] = w_m
+            eff['_mode'] = 'blended'
+            return eff
+
+        if archive_ok:
+            eff = dict(h)
+            eff['_p_start'] = a_p_start
+            eff['_mps'] = a_mps
+            eff['_bonus_ps'] = (h.get('bonus') or 0) / a_starts
+            eff['_yellows_ps'] = (h.get('yellow_cards') or 0) / a_starts
+            eff['_w_current'] = 0.0
+            eff['_mode'] = 'archive'
+            return eff
+
+        if cur_ok:
+            # No usable archive (new signing, promoted-club player under
+            # the minutes floor): current-season rates only. The caller
+            # blends the resulting xP with the price prior by exposure —
+            # this dict deliberately carries no archive fields.
+            eff = {
+                'starts': cur['starts'], 'minutes': cur['minutes'],
+                'expected_goals': float(cur['xg'] or 0),
+                'expected_goals_per_90': per90(cur['xg'], cur['minutes']),
+                'expected_assists_per_90': per90(cur['xa'], cur['minutes']),
+                'defensive_contribution_per_90':
+                    per90(cur['dc_actions'], cur['minutes']),
+                'saves_per_90': per90(cur['saves'], cur['minutes']),
+                'bonus': cur['bonus'], 'yellow_cards': cur['yellows'],
+                '_p_start': c_p_start,
+                '_mps': c_mps,
+                '_bonus_ps': (cur['bonus'] / cur['starts']
+                              if cur['starts'] else 0.0),
+                '_yellows_ps': (cur['yellows'] / cur['starts']
+                                if cur['starts'] else 0.0),
+                '_w_current': cur['minutes'] / (cur['minutes']
+                                                + BLEND_PRIOR_MINUTES),
+                '_mode': 'current',
+            }
+            return eff
+
+        return None
+
+    # ------------------------------------------------------------------
     def predict_gameweek(self, gameweek: int) -> Dict[int, float]:
         """Return {player_id: xP} for every available player."""
         teams = {t['id']: t for t in self.db.execute_query(
@@ -178,6 +352,7 @@ class ComponentColdStart:
         changes = self.config.get('manager_changes', {})
         promoted = self.config.get('promoted', {'att': 1.05, 'def': 1.75})
         promoted_teams = self.config.get('promoted_teams', {})
+        cur_team = self._current_team_rates(gameweek)
         for tid, t in teams.items():
             rates = self.team_rates.get(t['code'])
             if rates is None:
@@ -194,6 +369,15 @@ class ComponentColdStart:
                 dfn = self.league_def + (dfn - self.league_def) * (1 - d)
                 att *= chg.get('att_tilt', 1.0)
                 dfn *= chg.get('def_tilt', 1.0)
+            # ptwr ramp: observed 2026-27 scoring blends over the
+            # archive/config prior as matches accumulate. Applied AFTER
+            # dampening/tilts — those correct the archive component;
+            # current results are already observed under the new regime.
+            ct = cur_team.get(tid)
+            if ct:
+                w_t = ct['games'] / (ct['games'] + TEAM_BLEND_PRIOR_GAMES)
+                att = (1 - w_t) * att + w_t * ct['gf']
+                dfn = (1 - w_t) * dfn + w_t * ct['ga']
             team_att[tid], team_def[tid] = att, dfn
 
         # Per-team fixture context (opponent, venue, attack scaling,
@@ -208,8 +392,12 @@ class ComponentColdStart:
             FROM players WHERE status != 'u'
         """)
 
+        cur_rates = self._load_current_rates(gameweek)
+
         predictions: Dict[int, float] = {}
-        modeled = []           # (player, xp) with real component model
+        breakdowns: Dict[int, Dict] = {}
+        modeled = []           # (player, xp) archive/blended component model
+        current_only = []      # (p, fc, eff) current-season evidence only
         needs_prior = []       # players falling back to the price fit
 
         for p in players:
@@ -217,12 +405,20 @@ class ComponentColdStart:
             if fc is None:
                 predictions[p['id']] = 0.0     # blank GW
                 continue
-            h = self.hist.get(p['code'])
-            if h and h.get('minutes', 0) >= MIN_MINUTES and h.get('starts', 0) > 0:
-                xp = self._component_xp(p, h, fc)
-                modeled.append((p, xp))
-            else:
+            team_games = cur_team.get(p['team_id'], {}).get('games', 0)
+            eff = self._effective_history(p, cur_rates.get(p['id']),
+                                          team_games)
+            if eff is None:
                 needs_prior.append((p, fc))
+            elif eff['_mode'] == 'current':
+                current_only.append((p, fc, eff))
+            else:
+                bd: Dict = {}
+                xp = self._component_xp(p, eff, fc, breakdown=bd)
+                bd['mode'] = eff['_mode']
+                bd['xp'] = round(xp, 3)
+                modeled.append((p, xp))
+                breakdowns[p['id']] = bd
 
         # Price prior for the rest, fitted per position on the players
         # the component model just scored (self-calibrating to this
@@ -231,13 +427,50 @@ class ComponentColdStart:
         for p, fc in needs_prior:
             xp = self._price_prior_xp(p, fc, fits)
             predictions[p['id']] = xp
+            breakdowns[p['id']] = {'mode': 'price', 'xp': round(xp, 3)}
+        for p, fc, eff in current_only:
+            # New-to-PL player with real minutes this season: component
+            # xP from his observed rates, shrunk toward the price prior
+            # by exposure (ptwr ramp — by ~5 full matches his own data
+            # dominates).
+            bd = {}
+            xp_c = self._component_xp(p, eff, fc, breakdown=bd)
+            w = eff['_w_current']
+            xp = w * xp_c + (1 - w) * self._price_prior_xp(p, fc, fits)
+            predictions[p['id']] = xp
+            bd['mode'] = 'current'
+            bd['xp'] = round(xp, 3)
+            breakdowns[p['id']] = bd
         for p, xp in modeled:
             predictions[p['id']] = xp
 
+        self._store_breakdowns(gameweek, breakdowns)
         logger.info(
             f"ComponentColdStart GW{gameweek}: {len(modeled)} component-"
-            f"modeled, {len(needs_prior)} on price prior")
+            f"modeled, {len(current_only)} current-season-only, "
+            f"{len(needs_prior)} on price prior")
         return {pid: round(v, 3) for pid, v in predictions.items()}
+
+    def _store_breakdowns(self, gameweek: int, breakdowns: Dict[int, Dict]):
+        """Persist per-player category decompositions for the calibration
+        loop (ron_clanker-7u6u). Re-predicting a GW overwrites, so a
+        completed GW holds the last pre-deadline snapshot."""
+        try:
+            self.db.execute_update("""
+                CREATE TABLE IF NOT EXISTS component_breakdown (
+                    gameweek INTEGER NOT NULL,
+                    player_id INTEGER NOT NULL,
+                    data TEXT NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (gameweek, player_id)
+                )""")
+            self.db.execute_many(
+                "INSERT OR REPLACE INTO component_breakdown "
+                "(gameweek, player_id, data) VALUES (?, ?, ?)",
+                [(gameweek, pid, json.dumps(bd))
+                 for pid, bd in breakdowns.items()])
+        except Exception as e:
+            logger.warning(f"ComponentColdStart: breakdown store failed: {e}")
 
     # ------------------------------------------------------------------
     def _load_plbet_fixtures(self, teams) -> Dict[tuple, Dict]:
@@ -339,20 +572,19 @@ class ComponentColdStart:
         return ctx
 
     # ------------------------------------------------------------------
-    def _component_xp(self, p, h, fc) -> float:
+    def _component_xp(self, p, h, fc, breakdown: Optional[Dict] = None) -> float:
+        """Per-category xP. `h` comes from _effective_history and carries
+        precomputed role parameters (_p_start, _mps, _bonus_ps,
+        _yellows_ps) with the current-season ramp already blended in.
+        `breakdown`, when given, is filled with per-GW category
+        expectations for the calibration loop (probabilities/counts are
+        pre-venue, xp is final)."""
         et = p['element_type']
         att_ratio = fc['att_scale']
         def_ratio = fc['def_scale']
 
-        starts = h['starts']
-        minutes = h['minutes']
-        mps = min(90.0, minutes / starts)
-        p_start = min(0.95, starts / 38.0)
-        # Nailed-when-fit heuristic: heavy minutes per start with a real
-        # sample means absences were fitness/mid-season arrival, not
-        # selection — don't punish availability twice.
-        if mps >= 80 and starts >= 10:
-            p_start = max(p_start, 0.75)
+        mps = h['_mps']
+        p_start = h['_p_start']
         p60 = _p60_from_mps(mps)
         start_factor = mps / 90.0
 
@@ -365,41 +597,48 @@ class ComponentColdStart:
         # unbiased (0.98-1.05).
         season_xg = float(h.get('expected_goals') or 0)
         xg_shrink = 1.0 if season_xg >= 4 else (0.9 if season_xg >= 1 else 0.75)
-        pts += float(h.get('expected_goals_per_90') or 0) \
-            * start_factor * att_ratio * GOAL_POINTS[et] * xg_shrink
+        e_goals_ps = float(h.get('expected_goals_per_90') or 0) \
+            * start_factor * att_ratio * xg_shrink
+        pts += e_goals_ps * GOAL_POINTS[et]
 
-        pts += float(h.get('expected_assists_per_90') or 0) \
-            * start_factor * att_ratio * 3 * ASSIST_CORRECTION  # assists
+        e_assists_ps = float(h.get('expected_assists_per_90') or 0) \
+            * start_factor * att_ratio * ASSIST_CORRECTION      # assists
+        pts += e_assists_ps * 3
 
         lam_concede = fc['lam']
         p_cs = math.exp(-lam_concede)
         pts += p_cs * p60 * CS_POINTS[et]                       # clean sheet
 
+        p_2plus = 0.0
         if et in (1, 2):                                        # 2+ conceded
             p_2plus = 1 - math.exp(-lam_concede) * (1 + lam_concede)
             pts -= p_2plus
 
         thr = DC_THRESHOLD.get(et)
+        p_dc = 0.0
         if thr:                                                 # defcon
             lam_dc = float(h.get('defensive_contribution_per_90') or 0) \
                 * start_factor
             p_dc = 1 - _poisson_cdf(thr - 1, lam_dc)
             pts += 2 * p_dc
 
+        saves_pts_ps = 0.0
         if et == 1:                                             # saves
-            pts += float(h.get('saves_per_90') or 0) / 3.0 \
+            saves_pts_ps = float(h.get('saves_per_90') or 0) / 3.0 \
                 * def_ratio * start_factor
+            pts += saves_pts_ps
 
-        bonus_ps = (h.get('bonus') or 0) / starts               # bonus
+        bonus_ps = h['_bonus_ps']                               # bonus
         if et in (3, 4):
             bonus_scale = max(0.7, min(1.3, att_ratio))
         else:
             bonus_scale = max(0.7, min(1.3, 1.0 / def_ratio if def_ratio else 1.0))
         pts += bonus_ps * bonus_scale
 
-        pts -= (h.get('yellow_cards') or 0) / starts            # yellows
+        pts -= h['_yellows_ps']                                 # yellows
 
-        pts += self._set_piece_bonus(p, h)
+        pts += self._set_piece_bonus(p, h if h.get('_mode') != 'current'
+                                     else self.hist.get(p['code']))
 
         # --- blend start and bench-cameo scenarios ---
         xp = p_start * pts + (1 - p_start) * 0.5 * 1.2
@@ -410,7 +649,25 @@ class ComponentColdStart:
         if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
             xp *= max(0, min(100, chance)) / 100.0
 
-        return max(0.0, xp)
+        xp = max(0.0, xp)
+
+        if breakdown is not None:
+            breakdown.update({
+                'w_current': round(h.get('_w_current', 0.0), 3),
+                'p_start': round(p_start, 4),
+                'p60': round(p60, 4),
+                'mps': round(mps, 1),
+                'e_goals': round(e_goals_ps * p_start, 4),
+                'e_assists': round(e_assists_ps * p_start, 4),
+                'p_cs': round(p_cs * p60 * p_start, 4),
+                'p_2plus': round(p_2plus * p_start, 4),
+                'p_dc': round(p_dc * p_start, 4),
+                'e_bonus': round(bonus_ps * bonus_scale * p_start, 4),
+                'e_yellows': round(h['_yellows_ps'] * p_start, 4),
+                'e_saves_pts': round(saves_pts_ps * p_start, 4),
+            })
+
+        return xp
 
     def _set_piece_bonus(self, p, h) -> float:
         """Newly-gained set-piece duty this season (ron_clanker-4tf6).
