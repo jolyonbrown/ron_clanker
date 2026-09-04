@@ -58,6 +58,20 @@ FORMATION_MAX = {POS_GKP: 1, POS_DEF: 5, POS_MID: 5, POS_FWD: 3}
 # How many GWs ahead to evaluate for each chip type
 FH_HORIZON_GWS = 6    # look at next 6 GWs for FH opportunities
 WC_HORIZON_GWS = 4    # WC evaluates 4-GW uplift starting from each candidate GW
+
+# Absolute EV floors (noise guard, ron_clanker-<chip-ev-floor bead>):
+# the premium threshold is RELATIVE, so when the whole EV landscape is
+# small a chip can fire on a knife edge (GW3 2026-27: WC played at EV
+# 3.7 over 4 GWs — within single-player prediction noise, and the
+# decision flipped on transfers_needed 0 vs 1). A chip must clear an
+# absolute bar before the relative comparison even applies; the forced
+# (expiry) path bypasses floors deliberately.
+CHIP_EV_FLOOR = {
+    WILDCARD: 8.0,        # rebuild uplift over 4 GWs — ~2pts/GW real edge
+    FREE_HIT: 8.0,        # one-GW uplift; blank/DGW weeks clear this easily
+    TRIPLE_CAPTAIN: 8.0,  # captain xP — a DGW/standout spike, not a normal week
+    BENCH_BOOST: 10.0,    # 4-man bench total — DGW-loaded benches, not routine
+}
 WC_LOOKAHEAD_GWS = 6  # and considers starting WC in next 6 GWs
 
 # Bench Boost xP haircut for autosub realism (without BB, some bench xP
@@ -625,6 +639,12 @@ class ChipStrategyService:
         elif ev_now <= 0:
             play_now = False
             reason_bits.append("No positive EV this GW")
+        elif ev_now < CHIP_EV_FLOOR.get(chip_name, 0.0):
+            play_now = False
+            reason_bits.append(
+                f"Hold: EV {ev_now:.1f} below absolute floor "
+                f"{CHIP_EV_FLOOR[chip_name]:.0f} (noise guard)"
+            )
         elif best_future_ev <= 0:
             # No future GW has any EV visibility (predictions missing or
             # zero). ev_now >= 0 * threshold would fire unconditionally —

@@ -1550,7 +1550,8 @@ Captain: {captain['web_name']}
             logger.info("Ron: No chip used this week")
 
         # 7. Log decisions to database
-        self._log_decisions(gameweek, new_team, transfers, chip_used)
+        self._log_decisions(gameweek, new_team, transfers, chip_used,
+                            chip_decision=chip_decision)
 
         # 8. Save to draft_team
         logger.info(f"Ron: Saving draft team for GW{gameweek}...")
@@ -1740,7 +1741,8 @@ Captain: {captain['web_name']}
         gameweek: int,
         team: List[Dict[str, Any]],
         transfers: List[Dict[str, Any]],
-        chip_used: Optional[str]
+        chip_used: Optional[str],
+        chip_decision: Optional[Dict[str, Any]] = None,
     ) -> None:
         """
         Log all decisions to database for learning/review.
@@ -1750,6 +1752,8 @@ Captain: {captain['web_name']}
             team: Final squad
             transfers: Transfers made
             chip_used: Chip used (if any)
+            chip_decision: Full chip recommendation dict (reason, EV,
+                urgency) from decide_chip_usage, when a chip was played
         """
         # Log captain decision
         captain = next((p for p in team if p.get('is_captain')), None)
@@ -1804,14 +1808,28 @@ Captain: {captain['web_name']}
                     reasoning=transfer.get('reasoning', '')
                 )
 
-        # Log chip decision
-        chip_reasoning = f"Using {chip_used}" if chip_used else "No chip used"
+        # Log chip decision with the FULL strategy reasoning — GW3 2026-27
+        # left only "Using wildcard" behind and the decision took five
+        # reconstruction runs to explain post-hoc.
+        if chip_used and chip_decision:
+            chip_reasoning = chip_decision.get('reason') or f"Using {chip_used}"
+            chip_data = {
+                'chip': chip_used,
+                'reason': chip_decision.get('reason'),
+                'expected_value': chip_decision.get('expected_value'),
+                'urgency': chip_decision.get('urgency'),
+            }
+            chip_ev = chip_decision.get('expected_value') or 0
+        else:
+            chip_reasoning = "No chip used"
+            chip_data = {'chip': 'none'}
+            chip_ev = 0
         self.db.log_decision(
             gameweek=gameweek,
             decision_type='chip_usage',
-            decision_data={'chip': chip_used or 'none'},
+            decision_data=chip_data,
             reasoning=chip_reasoning,
-            expected_value=0,
+            expected_value=chip_ev,
             agent_source='RonManager',
             confidence=0.6
         )
