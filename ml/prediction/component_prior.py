@@ -65,6 +65,28 @@ TEAM_BLEND_PRIOR_GAMES = 6  # team GF/GA per game
 # minutes before his observed rates beat the price prior at all.
 CURRENT_MIN_MINUTES = 180
 
+# Per-category correction factors (ron_clanker-7u6u), multiplied into the
+# category's contribution AND its recorded breakdown value (so the
+# calibration loop measures RESIDUAL miscalibration). Defaults come from
+# the 2025-26 walk-forward (scripts/component_walkforward.py) steady
+# state — mid(6-19) and late(20-38) pooled ratios agreed within ~0.03 on
+# every corrected category. Overridable via
+# config/component_corrections.json. Goals/assists measured ~1.02 —
+# deliberately uncorrected. Starts are over-predicted (~0.87) but
+# attacking output per predicted start compensates; scaling shared
+# p_start would break goal/assist calibration, so p_start carries no
+# factor (see walk-forward notes in the mxuh bead).
+DEFAULT_CORRECTIONS = {
+    'cs': 0.85,        # exp(-λ) on a mean λ over-states CS across mixed opponents
+    'defcon': 0.85,    # conservative vs live 2026-27 signal (~0.6, n=2)
+    'bonus': 0.85,
+    'yellows': 0.85,
+    'goals': 1.0,
+    'assists': 1.0,
+    'conceded2': 1.0,
+    'saves': 1.0,      # structural floor fix below, not a factor
+}
+
 # plbet match-model export (docs/INTERFACE_PLBET.md): per-fixture
 # expected goals and clean-sheet probabilities from Jolyon's betting
 # campaign, refreshed every 3h, ~10-day horizon. Blended 50/50 into the
@@ -124,6 +146,7 @@ class ComponentColdStart:
         self._fixtures = json.load(open(snap / 'fixtures_all.json'))
 
         self.config = self._load_season_config(season_config)
+        self.corrections = self._load_corrections()
 
         # Last season's per-player stats keyed by stable player code
         self.hist = {e['code']: e for e in self._bootstrap['elements']}
@@ -145,6 +168,19 @@ class ComponentColdStart:
         if not archives:
             raise FileNotFoundError("no season archive found under data/archives/")
         return archives[-1].parent
+
+    @staticmethod
+    def _load_corrections() -> Dict[str, float]:
+        """Per-category factors; file overrides the walk-forward defaults."""
+        corrections = dict(DEFAULT_CORRECTIONS)
+        p = project_root / 'config' / 'component_corrections.json'
+        if p.exists():
+            try:
+                corrections.update(json.loads(p.read_text()))
+                logger.info(f"ComponentColdStart: corrections loaded from {p}")
+            except Exception as e:
+                logger.warning(f"ComponentColdStart: bad corrections {p}: {e}")
+        return corrections
 
     @staticmethod
     def _load_season_config(path: Optional[str]) -> Dict:
@@ -582,6 +618,7 @@ class ComponentColdStart:
         et = p['element_type']
         att_ratio = fc['att_scale']
         def_ratio = fc['def_scale']
+        cor = self.corrections
 
         mps = h['_mps']
         p_start = h['_p_start']
@@ -598,20 +635,22 @@ class ComponentColdStart:
         season_xg = float(h.get('expected_goals') or 0)
         xg_shrink = 1.0 if season_xg >= 4 else (0.9 if season_xg >= 1 else 0.75)
         e_goals_ps = float(h.get('expected_goals_per_90') or 0) \
-            * start_factor * att_ratio * xg_shrink
+            * start_factor * att_ratio * xg_shrink * cor['goals']
         pts += e_goals_ps * GOAL_POINTS[et]
 
         e_assists_ps = float(h.get('expected_assists_per_90') or 0) \
-            * start_factor * att_ratio * ASSIST_CORRECTION      # assists
+            * start_factor * att_ratio * ASSIST_CORRECTION \
+            * cor['assists']                                    # assists
         pts += e_assists_ps * 3
 
         lam_concede = fc['lam']
-        p_cs = math.exp(-lam_concede)
+        p_cs = math.exp(-lam_concede) * cor['cs']
         pts += p_cs * p60 * CS_POINTS[et]                       # clean sheet
 
         p_2plus = 0.0
         if et in (1, 2):                                        # 2+ conceded
-            p_2plus = 1 - math.exp(-lam_concede) * (1 + lam_concede)
+            p_2plus = (1 - math.exp(-lam_concede) * (1 + lam_concede)) \
+                * cor['conceded2']
             pts -= p_2plus
 
         thr = DC_THRESHOLD.get(et)
@@ -619,23 +658,30 @@ class ComponentColdStart:
         if thr:                                                 # defcon
             lam_dc = float(h.get('defensive_contribution_per_90') or 0) \
                 * start_factor
-            p_dc = 1 - _poisson_cdf(thr - 1, lam_dc)
+            p_dc = (1 - _poisson_cdf(thr - 1, lam_dc)) * cor['defcon']
             pts += 2 * p_dc
 
         saves_pts_ps = 0.0
         if et == 1:                                             # saves
-            saves_pts_ps = float(h.get('saves_per_90') or 0) / 3.0 \
-                * def_ratio * start_factor
+            # FPL pays floor(saves/3) per match; E[floor(S/3)] under
+            # Poisson is Σ_j P(S >= 3j), well below E[S]/3 (the naive
+            # /3 over-paid keepers 40-65% — walk-forward 2025-26 ratio
+            # 0.35-0.58 across the whole season).
+            lam_s = float(h.get('saves_per_90') or 0) \
+                * start_factor * def_ratio
+            saves_pts_ps = sum(
+                1 - _poisson_cdf(3 * j - 1, lam_s) for j in (1, 2, 3, 4)
+            ) * cor['saves']
             pts += saves_pts_ps
 
-        bonus_ps = h['_bonus_ps']                               # bonus
+        bonus_ps = h['_bonus_ps'] * cor['bonus']                # bonus
         if et in (3, 4):
             bonus_scale = max(0.7, min(1.3, att_ratio))
         else:
             bonus_scale = max(0.7, min(1.3, 1.0 / def_ratio if def_ratio else 1.0))
         pts += bonus_ps * bonus_scale
 
-        pts -= h['_yellows_ps']                                 # yellows
+        pts -= h['_yellows_ps'] * cor['yellows']                # yellows
 
         pts += self._set_piece_bonus(p, h if h.get('_mode') != 'current'
                                      else self.hist.get(p['code']))
@@ -663,7 +709,7 @@ class ComponentColdStart:
                 'p_2plus': round(p_2plus * p_start, 4),
                 'p_dc': round(p_dc * p_start, 4),
                 'e_bonus': round(bonus_ps * bonus_scale * p_start, 4),
-                'e_yellows': round(h['_yellows_ps'] * p_start, 4),
+                'e_yellows': round(h['_yellows_ps'] * cor['yellows'] * p_start, 4),
                 'e_saves_pts': round(saves_pts_ps * p_start, 4),
             })
 
