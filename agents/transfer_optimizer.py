@@ -365,6 +365,20 @@ class TransferOptimizer:
         # the submission.
         all_options = self._filter_club_legal(all_options, current_team)
 
+        # Forced transfers already consume their players. Options were
+        # evaluated against the ORIGINAL squad, so without this filter
+        # optimize_multi_transfers re-recommends the exact forced swap
+        # and forced + optional duplicates it — the draft grows to 16
+        # and FPL rejects the picks (GW5 2026-27: suspended Foden →
+        # Tavernier landed as both forced AND optional, twice-logged,
+        # submission failed 4h before deadline).
+        if forced_transfers:
+            forced_out = {t.player_out_id for t in forced_transfers}
+            forced_in = {t.player_in_id for t in forced_transfers}
+            all_options = [o for o in all_options
+                           if o.player_out_id not in forced_out
+                           and o.player_in_id not in forced_in]
+
         # Step 4: Chip decisions now handled by manager separately
         # TransferOptimizer focuses purely on transfer recommendations
         chip_recommendation = None

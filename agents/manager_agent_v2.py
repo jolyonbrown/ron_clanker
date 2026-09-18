@@ -1715,6 +1715,18 @@ Captain: {captain['web_name']}
             player_out = transfer['player_out']
             player_in = transfer['player_in']
 
+            # Guard against a duplicated recommendation: removing the
+            # outgoing player is an idempotent filter but appending the
+            # incoming one is not — a repeated transfer once grew the
+            # squad to 16 and FPL rejected the picks (GW5 2026-27).
+            player_in_id = player_in.get('player_id', player_in.get('id'))
+            if any(p.get('player_id', p.get('id')) == player_in_id
+                   for p in new_team):
+                logger.warning(
+                    f"Ron: skipping duplicate transfer in — player "
+                    f"{player_in.get('web_name', player_in_id)} already in squad")
+                continue
+
             # Remove player out (compare player_id)
             player_out_id = player_out.get('player_id', player_out.get('id'))
             new_team = [
