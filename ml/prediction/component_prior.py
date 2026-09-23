@@ -77,6 +77,15 @@ START_PRIOR_SCALE = 1.1
 START_PRIOR_K = 0.5
 START_DECAY = 0.5
 START_PRIOR_UNKNOWN = 0.5   # no archive (new to the PL)
+
+# Opponent defcon factor (ron_clanker-hh63): some opponents concede more
+# defensive actions than others (they dominate the ball / attack more).
+# Split-half reliability on 2026-27 GW1-5: MID/FWD r=+0.36, DEF r=+0.19
+# — real but noisy, so heavily shrunk toward 1.0: weight = team games /
+# (team games + K). Causal test (GW3-5, factors from earlier GWs only):
+# Brier 0.1335 -> 0.1327 at these K; weaker shrinkage made it WORSE.
+# Re-run the test around GW10 before loosening K.
+DC_OPP_SHRINK_K = {'DEF': 10.0, 'MID': 4.0}
 # A player with no usable archive record needs this many current-season
 # minutes before his observed rates beat the price prior at all.
 CURRENT_MIN_MINUTES = 180
@@ -306,6 +315,47 @@ class ComponentColdStart:
             den += wt
         return min(0.95, max(0.0, num / den))
 
+    def _opponent_dc_factors(self, before_gw: int) -> Dict[tuple, float]:
+        """{('DEF'|'MID', opponent_team_id): multiplier on a player's
+        expected defensive actions}. MID covers MID and FWD (both count
+        recoveries). Each player's expectation uses his OTHER matches
+        (leave-one-out), so a player's own big game isn't credited to
+        the opponent."""
+        rows = self.db.execute_query("""
+            SELECT h.player_id, h.minutes, h.defensive_contribution_points AS dc,
+                   p.element_type, p.team_id, f.team_h, f.team_a
+            FROM player_gameweek_history h
+            JOIN players p ON p.id = h.player_id
+            JOIN fixtures f ON f.id = h.fixture_id
+            WHERE h.gameweek < ? AND h.minutes >= 60
+              AND p.element_type IN (2, 3, 4)""", (before_gw,))
+        tot: Dict[int, list] = defaultdict(lambda: [0.0, 0.0])
+        for r in rows:
+            tot[r['player_id']][0] += r['dc'] or 0
+            tot[r['player_id']][1] += r['minutes']
+        agg: Dict[tuple, list] = defaultdict(lambda: [0.0, 0.0, set()])
+        for r in rows:
+            a, m = tot[r['player_id']]
+            other_m = m - r['minutes']
+            if other_m < 90:
+                continue
+            expected = (a - (r['dc'] or 0)) / other_m * r['minutes']
+            if expected <= 0:
+                continue
+            opp = r['team_a'] if r['team_h'] == r['team_id'] else r['team_h']
+            cls = 'DEF' if r['element_type'] == 2 else 'MID'
+            key = (cls, opp)
+            agg[key][0] += r['dc'] or 0
+            agg[key][1] += expected
+            agg[key][2].add((r['team_h'], r['team_a']))
+        factors = {}
+        for (cls, opp), (actual, expected, games) in agg.items():
+            if expected <= 0 or actual <= 0:
+                continue
+            w = len(games) / (len(games) + DC_OPP_SHRINK_K[cls])
+            factors[(cls, opp)] = math.exp(w * math.log(actual / expected))
+        return factors
+
     def _current_team_rates(self, before_gw: int) -> Dict[int, Dict]:
         """This season's observed GF/GA per game by team_id."""
         gf, ga, n = defaultdict(float), defaultdict(float), defaultdict(int)
@@ -484,6 +534,7 @@ class ComponentColdStart:
 
         cur_rates = self._load_current_rates(gameweek)
         seq_player, seq_team = self._load_start_sequences(gameweek)
+        self._dc_opp = self._opponent_dc_factors(gameweek)
 
         # Availability for THIS gameweek (chance of playing describes the
         # next round only; later GWs read return dates from the news)
@@ -719,9 +770,12 @@ class ComponentColdStart:
 
         thr = DC_THRESHOLD.get(et)
         p_dc = 0.0
+        dc_opp = 1.0
         if thr:                                                 # defcon
+            dc_opp = getattr(self, '_dc_opp', {}).get(
+                ('DEF' if et == 2 else 'MID', fc['opp']), 1.0)
             lam_dc = float(h.get('defensive_contribution_per_90') or 0) \
-                * start_factor
+                * start_factor * dc_opp
             p_dc = (1 - _poisson_cdf(thr - 1, lam_dc)) * cor['defcon']
             pts += 2 * p_dc
 
@@ -774,6 +828,7 @@ class ComponentColdStart:
                 'p_cs': round(p_cs * p60 * p_start, 4),
                 'p_2plus': round(p_2plus * p_start, 4),
                 'p_dc': round(p_dc * p_start, 4),
+                'dc_opp': round(dc_opp, 3),
                 'e_bonus': round(bonus_ps * bonus_scale * p_start, 4),
                 'e_yellows': round(h['_yellows_ps'] * cor['yellows'] * p_start, 4),
                 'e_saves_pts': round(saves_pts_ps * p_start, 4),
