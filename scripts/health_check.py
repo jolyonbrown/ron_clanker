@@ -65,25 +65,17 @@ def check_intelligence_cache():
     try:
         db = Database()
 
-        # Check if youtube transcripts exist (proxy for intelligence gathering)
+        # Intelligence is measured via intelligence_cache when it exists
         tables = db.execute_query("""
             SELECT name FROM sqlite_master
             WHERE type='table' AND name='intelligence_cache'
         """)
 
         if not tables:
-            # Table doesn't exist yet - check youtube_transcripts as proxy
-            recent = db.execute_query("""
-                SELECT COUNT(*) as count
-                FROM youtube_transcripts
-                WHERE created_at > datetime('now', '-7 days')
-            """)
-
-            if recent and recent[0]['count'] > 0:
-                count = recent[0]['count']
-                return True, f"{count} YouTube transcripts cached (intelligence proxy)"
-            else:
-                return True, "Intelligence cache table not yet created (OK for now)"
+            # The youtube_* tables were dropped as dead in the 2025-26
+            # season-end cleanup, and daily_scout does not persist what it
+            # gathers — there is nothing to measure yet.
+            return True, "Scout output not persisted (no intelligence_cache table)"
 
         # Intelligence cache table exists
         recent = db.execute_query("""

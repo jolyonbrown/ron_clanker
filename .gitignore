@@ -242,3 +242,7 @@ archive/
 # Runtime state (sensitive: browser session holds FPL auth tokens)
 data/.browser_state/
 data/.deadline_scheduler_state.json
+
+# Pipeline completion markers (runtime state) and rotated logs
+data/.pipeline_complete_*.json
+logs/*.log.gz

@@ -131,17 +131,6 @@ async def main():
     else:
         print("\n⚠️  Intelligence cache table not yet created")
 
-    # YouTube cache statistics
-    youtube_stats = db.execute_query("""
-        SELECT
-            COUNT(*) as total,
-            SUM(CASE WHEN expires_at > CURRENT_TIMESTAMP THEN 1 ELSE 0 END) as valid
-        FROM youtube_transcripts
-    """)
-    if youtube_stats and youtube_stats[0]['total']:
-        print(f"\nYouTube transcripts cached: {youtube_stats[0]['total']}")
-        print(f"  Valid (not expired): {youtube_stats[0]['valid']}")
-
     duration = (datetime.now() - start_time).total_seconds()
 
     logger.info(f"ScoutDaily: Complete - Duration: {duration:.1f}s, Intelligence items: {len(intelligence)}, GW: {current_gw}")

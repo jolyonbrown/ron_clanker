@@ -64,26 +64,6 @@ def main():
         logger.warning(f"DBMaintenance: Could not clean intelligence: {e}")
         print(f"⚠️  Intelligence cleanup skipped: {e}")
 
-    # Clean up expired YouTube transcripts
-    print("\n" + "-" * 80)
-    print("CLEANING EXPIRED TRANSCRIPTS")
-    print("-" * 80)
-
-    try:
-        deleted = db.execute_update("""
-            DELETE FROM youtube_transcripts
-            WHERE expires_at < CURRENT_TIMESTAMP
-        """)
-
-        if deleted > 0:
-            print(f"✓ Deleted {deleted} expired transcripts")
-        else:
-            print("✓ No expired transcripts")
-
-    except Exception as e:
-        logger.warning(f"DBMaintenance: Could not clean transcripts: {e}")
-        print(f"⚠️  Transcript cleanup skipped: {e}")
-
     # Analyze tables (update statistics for query optimizer)
     print("\n" + "-" * 80)
     print("ANALYZING TABLES")
