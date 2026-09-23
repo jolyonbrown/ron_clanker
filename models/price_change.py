@@ -132,9 +132,14 @@ class PriceChangePredictor:
         features = []
 
         # Transfer metrics
-        net_transfers = player_data.get('net_transfers', 0)
-        transfers_in = player_data.get('transfers_in', 0)
-        transfers_out = player_data.get('transfers_out', 0)
+        transfers_in = player_data.get('transfers_in', 0) or 0
+        transfers_out = player_data.get('transfers_out', 0) or 0
+        # Snapshot rows (training) carry net_transfers; live bootstrap
+        # rows (prediction) don't — derive it identically there, or the
+        # key feature serves as a constant 0 (train/serve skew).
+        net_transfers = player_data.get('net_transfers')
+        if net_transfers is None:
+            net_transfers = transfers_in - transfers_out
 
         # Normalize net transfers (key feature)
         features.append(net_transfers / 100000.0)  # Scale to reasonable range
@@ -146,7 +151,10 @@ class PriceChangePredictor:
         features.append(net_transfer_rate)
 
         # Ownership
-        selected_by = player_data.get('selected_by_percent', 0.0)
+        # FPL's API sends selected_by_percent as a STRING ("38.7"); the
+        # division raised for every player and the nightly job stored no
+        # predictions all of 2026-27 until this was coerced.
+        selected_by = float(player_data.get('selected_by_percent') or 0.0)
         features.append(selected_by / 10.0)  # Normalize
 
         # Performance metrics
@@ -157,13 +165,13 @@ class PriceChangePredictor:
         features.append(points_per_game)
 
         # Price metrics
-        now_cost = player_data.get('now_cost', 40) / 10.0  # Convert to £m
+        now_cost = (player_data.get('now_cost') or 40) / 10.0  # Convert to £m
         features.append(now_cost)
 
-        cost_change_event = player_data.get('cost_change_event', 0) / 10.0
+        cost_change_event = (player_data.get('cost_change_event') or 0) / 10.0
         features.append(cost_change_event)
 
-        cost_change_start = player_data.get('cost_change_start', 0) / 10.0
+        cost_change_start = (player_data.get('cost_change_start') or 0) / 10.0
         features.append(cost_change_start)
 
         # Position (one-hot encoding)

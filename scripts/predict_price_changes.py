@@ -96,7 +96,7 @@ async def predict_prices():
                     prediction_data = {
                         'player_id': player['id'],
                         'player_name': player['web_name'],
-                        'team': player['team_name'],
+                        'team': player.get('team_name') or player.get('team'),
                         'position': player['element_type'],
                         'price': player['now_cost'] / 10.0,
                         'predicted_change': predicted_change,
@@ -159,7 +159,7 @@ async def predict_prices():
             print()
 
             for i, player in enumerate(rises[:10], 1):
-                print(f"{i:2d}. {player['player_name']:20s} ({player['team']:15s}) "
+                print(f"{i:2d}. {player['player_name']:20s} ({str(player['team']):15s}) "
                       f"£{player['price']:.1f}m | "
                       f"Confidence: {player['confidence']:.0%} | "
                       f"Net: {player['net_transfers']:>8,} | "
@@ -174,7 +174,7 @@ async def predict_prices():
             print()
 
             for i, player in enumerate(falls[:10], 1):
-                print(f"{i:2d}. {player['player_name']:20s} ({player['team']:15s}) "
+                print(f"{i:2d}. {player['player_name']:20s} ({str(player['team']):15s}) "
                       f"£{player['price']:.1f}m | "
                       f"Confidence: {player['confidence']:.0%} | "
                       f"Net: {player['net_transfers']:>8,} | "
