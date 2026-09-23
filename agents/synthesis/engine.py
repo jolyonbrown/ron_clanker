@@ -135,120 +135,184 @@ class DecisionSynthesisEngine:
             )
             return cached
 
-        logger.info(f"DecisionSynthesis: Running ML predictions for GW{gameweek}")
+        logger.info(f"DecisionSynthesis: Running predictions for GW{gameweek}")
 
-        # Season cold start: no gameweek history yet (GW1 of a fresh
-        # season). The ML feature pipeline and the form fallback both
-        # feed off current-season data, so every prediction would come
-        # out ~0 and the optimizer would pick noise. Use last season's
-        # code-keyed history plus a price prior instead.
-        if self._season_cold_start():
-            logger.info(
-                "DecisionSynthesis: Season cold start detected — using "
-                "component prior (fallback: pts/38 + price prior)"
-            )
-            try:
-                from ml.prediction.component_prior import ComponentColdStart
-                if not hasattr(self, '_component_prior'):
-                    self._component_prior = ComponentColdStart(self.db)
-                predictions = self._component_prior.predict_gameweek(gameweek)
-            except Exception as e:
-                logger.warning(
-                    f"DecisionSynthesis: component prior failed ({e}) — "
-                    f"falling back to pts/38 prior")
-                predictions = self._cold_start_predictions(gameweek)
-            try:
-                predictions = self.news_adjuster.adjust_predictions(
-                    predictions, gameweek)
-            except Exception as e:
-                logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
-            predictions = self._apply_dgw_multiplier(predictions, gameweek)
-            self._store_predictions(predictions, gameweek)
-            return predictions
+        # Two ensemble members, blended by recent out-of-sample error
+        # (ron_clanker-ptwr parts 2-3). The component prior always runs —
+        # it is the interpretable sanity floor and the only member that
+        # works from GW1. The ML ensemble runs in SHADOW from the start of
+        # the season and earns weight only through scored results
+        # (scripts/score_prediction_models.py, post-GW): its features read
+        # live season aggregates, so no retroactive test of it is honest —
+        # the hard switch at 6 GWs it replaces would have handed over on
+        # faith.
+        members: Dict[str, Dict[int, float]] = {}
+        members['component'] = self._component_member(gameweek)
+        ml = self._ml_member(gameweek)
+        if ml:
+            members['ml'] = ml
 
-        # Load trained models (auto-detect latest version)
+        w_ml = self._ml_blend_weight() if 'ml' in members else 0.0
+        if w_ml > 0:
+            comp, mlp = members['component'], members['ml']
+            predictions = {
+                pid: (1 - w_ml) * comp.get(pid, 0.0) + w_ml * mlp.get(pid, 0.0)
+                for pid in set(comp) | set(mlp)
+            }
+            logger.info(f"DecisionSynthesis: blend GW{gameweek} "
+                        f"w_ml={w_ml:.2f} (component {1 - w_ml:.2f})")
+        else:
+            predictions = members['component']
+        members['blend'] = predictions
+
+        self._store_shadow(gameweek, members)
+        self._store_predictions(predictions, gameweek)
+        print(f"\n📊 Predictions GW{gameweek}: {len(predictions)} players "
+              f"(ML weight {w_ml:.2f}, members: {', '.join(sorted(members))})")
+        return predictions
+
+    # ------------------------------------------------------------------
+    # Ensemble members
+    # ------------------------------------------------------------------
+
+    def _component_member(self, gameweek: int) -> Dict[int, float]:
+        """Component prior xP, GW totals. Availability (chance of
+        playing) and start probability are inside the model, so the news
+        adjuster runs with FPL-status handling OFF here (double-count)."""
         try:
-            self.performance_predictor.load_models(version=None)  # Auto-detect latest
+            from ml.prediction.component_prior import ComponentColdStart
+            if not hasattr(self, '_component_prior'):
+                self._component_prior = ComponentColdStart(self.db)
+            predictions = self._component_prior.predict_gameweek(gameweek)
         except Exception as e:
-            logger.warning(f"DecisionSynthesis: Could not load models: {e}")
-            logger.warning("DecisionSynthesis: Will use fallback predictions")
-            print(f"\n⚠️  ML Models not available - using fallback predictions based on form")
-            return self._apply_play_probability(
-                self._fallback_predictions(gameweek), gameweek
-            )
+            logger.warning(
+                f"DecisionSynthesis: component prior failed ({e}) — "
+                f"falling back to pts/38 prior")
+            predictions = self._cold_start_predictions(gameweek)
+        try:
+            predictions = self.news_adjuster.adjust_predictions(
+                predictions, gameweek, apply_fpl_status=False)
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
+        return self._apply_dgw_multiplier(predictions, gameweek)
 
-        # Get all players
+    def _ml_member(self, gameweek: int) -> Optional[Dict[int, float]]:
+        """Stacked-ensemble xP, GW totals, or None when the models cannot
+        load or the season has no history for their features yet."""
+        if not self._season_has_history():
+            return None
+        if not getattr(self, '_ml_models_loaded', False):
+            try:
+                self.performance_predictor.load_models(version=None)
+                self._ml_models_loaded = True
+            except Exception as e:
+                logger.warning(f"DecisionSynthesis: ML models unavailable: {e}")
+                return None
+
         players = self.db.execute_query("""
-            SELECT id, web_name, element_type, team_id, now_cost
-            FROM players
-            WHERE status != 'u'
-            ORDER BY id
+            SELECT id, web_name FROM players WHERE status != 'u' ORDER BY id
         """)
-
-        if not players:
-            logger.error("DecisionSynthesis: No players found")
-            return {}
-
-        predictions = {}
-
+        predictions: Dict[int, float] = {}
+        failures = 0
         for player in players:
             try:
-                # Engineer features for this player
                 features = self.feature_engineer.engineer_features(
-                    player_id=player['id'],
-                    gameweek=gameweek
-                )
-
+                    player_id=player['id'], gameweek=gameweek)
                 if features:
-                    # Get form sequence for transformer (last 6 GWs of raw stats)
-                    form_sequence_dicts = self._get_form_sequence_dicts(player['id'], gameweek)
-
-                    # Get ML prediction (includes transformer if available)
-                    xp = self.performance_predictor.predict(
-                        features,
-                        form_sequence_dicts=form_sequence_dicts
-                    )
-                    predictions[player['id']] = float(xp)
+                    form_sequence_dicts = self._get_form_sequence_dicts(
+                        player['id'], gameweek)
+                    predictions[player['id']] = float(
+                        self.performance_predictor.predict(
+                            features, form_sequence_dicts=form_sequence_dicts))
                 else:
-                    # Fallback to simple form-based prediction
                     predictions[player['id']] = self._simple_prediction(player['id'])
-
             except Exception as e:
-                logger.warning(f"DecisionSynthesis: Prediction failed for {player['web_name']}: {e}")
-                predictions[player['id']] = 2.0  # Safe fallback
+                failures += 1
+                logger.debug(f"DecisionSynthesis: ML failed for {player['web_name']}: {e}")
+        if not predictions or failures > len(players) // 2:
+            logger.warning(
+                f"DecisionSynthesis: ML member unusable for GW{gameweek} "
+                f"({failures} failures) — omitted")
+            return None
 
-        logger.info(f"DecisionSynthesis: Generated {len(predictions)} predictions")
-        print(f"\n📊 ML Predictions: Generated {len(predictions)} predictions for all players")
+        # FPL status (injured/doubtful/suspended/unavailable) — the ML
+        # features cannot see it. The adjuster used to skip this entirely
+        # whenever no news intelligence existed (all of 2026-27 so far).
+        predictions = self.news_adjuster.adjust_predictions(
+            predictions, gameweek, apply_fpl_status=True)
+        # Raw model output is per fixture (see _apply_dgw_multiplier)
+        predictions = self._apply_dgw_multiplier(predictions, gameweek)
+        # Two-stage P(plays) x E[points | plays] — measured on 2025-26:
+        # MAE -20%, top-15 no-shows -48%.
+        return self._apply_play_probability(predictions, gameweek)
 
-        # Apply news-based adjustments
-        print(f"\n📰 Applying news intelligence adjustments...")
-        adjusted_predictions = self.news_adjuster.adjust_predictions(predictions, gameweek)
-        print(f"   ✓ Adjusted {len([k for k in predictions.keys() if predictions[k] != adjusted_predictions.get(k, predictions[k])])} predictions based on news")
+    # Blend-weight policy: inverse-MSE over the last ML_BLEND_WINDOW
+    # scored GWs where both members were scored, zero until
+    # ML_MIN_SCORED_GWS exist, capped so the component prior always keeps
+    # a voice (bead ptwr item 4: permanent ensemble member + sanity floor).
+    ML_BLEND_WINDOW = 3
+    ML_MIN_SCORED_GWS = 2
+    ML_WEIGHT_CAP = 0.8
 
-        # Sum across DGW fixtures so the stored xP is the gameweek total
-        # rather than a per-fixture value. The model receives one fixture's
-        # features (FeatureEngineer.get_fixture_difficulty uses LIMIT 1) so
-        # raw output is per-fixture. Multiplying by fixture count gives a
-        # reasonable GW-total under the simplifying assumption that DGW
-        # opponents have similar difficulty (true on average; can over- or
-        # under-estimate individual cases). Documented as bug ron_clanker-...
-        # — accepted as-is for now because it's the right ballpark and
-        # keeps DGW players from being systematically undervalued in TC,
-        # captain, and squad-rank decisions (GW36 2026-05-09 case).
-        adjusted_predictions = self._apply_dgw_multiplier(adjusted_predictions, gameweek)
+    def _ml_blend_weight(self) -> float:
+        try:
+            rows = self.db.execute_query("""
+                SELECT gameweek, model, mse FROM model_scores
+                WHERE model IN ('component', 'ml')
+                ORDER BY gameweek DESC""")
+        except Exception:
+            return 0.0      # table not created until the first scoring run
+        by_gw: Dict[int, Dict[str, float]] = {}
+        for r in rows:
+            by_gw.setdefault(r['gameweek'], {})[r['model']] = r['mse']
+        both = [g for g in sorted(by_gw, reverse=True)
+                if 'component' in by_gw[g] and 'ml' in by_gw[g]
+                and by_gw[g]['component'] and by_gw[g]['ml']]
+        both = both[:self.ML_BLEND_WINDOW]
+        if len(both) < self.ML_MIN_SCORED_GWS:
+            return 0.0
+        mse_c = sum(by_gw[g]['component'] for g in both) / len(both)
+        mse_m = sum(by_gw[g]['ml'] for g in both) / len(both)
+        w = (1 / mse_m) / (1 / mse_m + 1 / mse_c)
+        return round(min(self.ML_WEIGHT_CAP, w), 3)
 
-        # Two-stage: multiply by P(plays) so stored xP prices rotation/
-        # availability risk. Walk-forward by construction live — the DB
-        # cannot contain minutes from unplayed gameweeks. Measured on
-        # 2025-26: prediction MAE -20%, top-15 no-shows -48%.
-        adjusted_predictions = self._apply_play_probability(
-            adjusted_predictions, gameweek
-        )
+    def _season_has_history(self) -> bool:
+        rows = self.db.execute_query(
+            "SELECT COUNT(DISTINCT gameweek) AS n FROM player_gameweek_history")
+        return rows[0]['n'] > 0
 
-        # Store to database (store adjusted predictions)
-        self._store_predictions(adjusted_predictions, gameweek)
-
-        return adjusted_predictions
+    def _store_shadow(self, gameweek: int, members: Dict[str, Dict[int, float]]):
+        """Persist each member's predictions for post-GW scoring. Only
+        BEFORE the gameweek's deadline — a prediction written after it
+        (daily jobs re-predicting a live GW) would score with hindsight.
+        Re-predicting overwrites, so the last pre-deadline pass is what
+        gets scored."""
+        try:
+            dl = self.db.execute_query(
+                "SELECT deadline_time FROM gameweeks WHERE id = ?", (gameweek,))
+            if dl and dl[0]['deadline_time']:
+                from datetime import timezone
+                deadline = datetime.fromisoformat(
+                    dl[0]['deadline_time'].replace('Z', '+00:00'))
+                if datetime.now(timezone.utc) >= deadline:
+                    return
+            self.db.execute_update("""
+                CREATE TABLE IF NOT EXISTS prediction_shadow (
+                    gameweek INTEGER NOT NULL,
+                    player_id INTEGER NOT NULL,
+                    model TEXT NOT NULL,
+                    xp REAL NOT NULL,
+                    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY (gameweek, player_id, model)
+                )""")
+            self.db.execute_many(
+                "INSERT OR REPLACE INTO prediction_shadow "
+                "(gameweek, player_id, model, xp) VALUES (?, ?, ?, ?)",
+                [(gameweek, pid, model, float(xp))
+                 for model, preds in members.items()
+                 for pid, xp in preds.items()])
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: shadow store failed: {e}")
 
     def _apply_play_probability(self, predictions: Dict[int, float],
                                 gameweek: int) -> Dict[int, float]:
@@ -313,21 +377,6 @@ class DecisionSynthesisEngine:
             )
 
         return adjusted
-
-    # Component prior stays in charge until the season has this many
-    # completed GWs. ML features (form sequences, rolling windows,
-    # calibration pairs) are data-starved below it — GW2 on one GW of
-    # history reproduces the silent-garbage regime the 2025-26 backtest
-    # flagged (GW15 constant-2.0 fallback). Handover ramp tracked in
-    # ron_clanker beads.
-    COLD_START_MIN_GWS = 6
-
-    def _season_cold_start(self) -> bool:
-        """True while the current season lacks enough gameweek data for
-        the ML path to be trustworthy (not merely 'any data at all')."""
-        rows = self.db.execute_query(
-            "SELECT COUNT(DISTINCT gameweek) AS n FROM player_gameweek_history")
-        return rows[0]['n'] < self.COLD_START_MIN_GWS
 
     def _cold_start_predictions(self, gameweek: int) -> Dict[int, float]:
         """

@@ -38,52 +38,62 @@ class NewsAwarePredictionAdjuster:
     def adjust_predictions(
         self,
         predictions: Dict[int, float],
-        gameweek: int
+        gameweek: int,
+        apply_fpl_status: bool = True,
     ) -> Dict[int, float]:
         """
-        Adjust ML predictions based on recent news intelligence.
+        Adjust predictions for FPL availability status and recent news
+        intelligence.
 
         Args:
             predictions: Dict mapping player_id -> predicted_points
             gameweek: Target gameweek
+            apply_fpl_status: scale by FPL status/chance of playing. Pass
+                False for members that already model availability (the
+                component prior) — applying it twice squares the penalty.
 
         Returns:
             Adjusted predictions dict
         """
-        logger.info(f"Adjusting predictions for GW{gameweek} based on news intelligence")
+        logger.info(f"Adjusting predictions for GW{gameweek} "
+                    f"(fpl_status={'on' if apply_fpl_status else 'off'})")
 
-        # Fetch recent news intelligence from database
         news_intel = self._fetch_news_intelligence(hours=48)
-
-        if not news_intel:
-            logger.warning("No recent news intelligence found - returning unadjusted predictions")
+        # FPL status handling must NOT depend on news existing: until
+        # 2026-09-23 an early return here skipped it whenever no news
+        # intelligence had been gathered — all of 2026-27 — so injured
+        # and suspended players would have kept full ML xP.
+        if not news_intel and not apply_fpl_status:
             return predictions
+        news_intel = news_intel or {}
 
         adjusted = predictions.copy()
         adjustments_made = []
 
-        for player_id, base_prediction in predictions.items():
-            # Get player details including FPL API availability
-            player = self.db.execute_query("""
-                SELECT id, web_name, now_cost, selected_by_percent, form,
-                       status, chance_of_playing_next_round
-                FROM players WHERE id = ?
-            """, (player_id,))
+        ids = list(predictions.keys())
+        info = {}
+        for i in range(0, len(ids), 500):
+            chunk = ids[i:i + 500]
+            for r in self.db.execute_query(f"""
+                    SELECT id, web_name, now_cost, selected_by_percent, form,
+                           status, chance_of_playing_next_round
+                    FROM players WHERE id IN ({','.join('?' * len(chunk))})
+                    """, tuple(chunk)):
+                info[r['id']] = r
 
-            if not player:
+        for player_id, base_prediction in predictions.items():
+            p = info.get(player_id)
+            if not p:
                 continue
 
-            player_name = player[0]['web_name']
-            price = player[0]['now_cost'] / 10.0
-            form = float(player[0].get('form', 0) or 0)
-            fpl_status = player[0].get('status', 'a')  # 'a' = available, 'u' = unavailable, 'i' = injured, 's' = suspended
-            chance_of_playing = player[0].get('chance_of_playing_next_round')  # 0-100 or None
+            player_name = p['web_name']
+            price = p['now_cost'] / 10.0
+            form = float(p.get('form', 0) or 0)
+            fpl_status = p.get('status', 'a')  # a / d doubtful / i injured / s suspended / u unavailable / n not eligible
+            chance_of_playing = p.get('chance_of_playing_next_round')  # 0-100 or None
 
-            # Check if we have news intelligence on this player
-            # Try exact match first, then fuzzy match (surname)
             player_intel = news_intel.get(player_name)
-
-            if not player_intel:
+            if not player_intel and news_intel:
                 # Try matching by surname in the intelligence
                 for intel_name, intel_data in news_intel.items():
                     if player_name.lower() in intel_name.lower() or intel_name.lower() in player_name.lower():
@@ -94,25 +104,15 @@ class NewsAwarePredictionAdjuster:
             adjustment_factor = 1.0
             reason = []
 
-            if fpl_status == 'u' or fpl_status == 's':
-                # FPL says unavailable or suspended - override everything
-                adjustment_factor *= 0.0
-                reason.append(f"FPL API: {fpl_status.upper()} (unavailable)")
-
-            elif fpl_status == 'i' and chance_of_playing is not None:
-                # FPL says injured with percentage chance
-                if chance_of_playing == 0:
-                    adjustment_factor *= 0.1  # 90% penalty
-                    reason.append(f"FPL API: 0% chance of playing")
-                elif chance_of_playing <= 25:
-                    adjustment_factor *= 0.3  # 70% penalty
-                    reason.append(f"FPL API: {chance_of_playing}% chance")
-                elif chance_of_playing <= 50:
-                    adjustment_factor *= 0.6  # 40% penalty
-                    reason.append(f"FPL API: {chance_of_playing}% chance")
-                elif chance_of_playing <= 75:
-                    adjustment_factor *= 0.8  # 20% penalty
-                    reason.append(f"FPL API: {chance_of_playing}% chance")
+            if apply_fpl_status:
+                if fpl_status in ('u', 's', 'n'):
+                    adjustment_factor *= 0.0
+                    reason.append(f"FPL API: {fpl_status.upper()} (unavailable)")
+                elif fpl_status in ('i', 'd') and chance_of_playing is not None:
+                    # Same treatment as the component prior, so blended
+                    # members agree on availability
+                    adjustment_factor *= max(0, min(100, chance_of_playing)) / 100.0
+                    reason.append(f"FPL API: {fpl_status.upper()} {chance_of_playing}% chance")
 
             # PRIORITY 2: News intelligence (only if FPL API doesn't say unavailable)
             if player_intel and fpl_status not in ['u', 's']:
@@ -159,8 +159,10 @@ class NewsAwarePredictionAdjuster:
                 })
 
             # PREMIUM PLAYER FLOOR: Never predict too low for players > £12m with good form
-            # This prevents benching Haaland-type disasters
-            if price >= 12.0 and form >= 5.0:
+            # This prevents benching Haaland-type disasters. Available
+            # players only — it used to lift injured premiums straight
+            # back over their status penalty.
+            if price >= 12.0 and form >= 5.0 and fpl_status == 'a':
                 # Minimum prediction for premium players = 60% of form (e.g., form 12 → min 7.2 xP)
                 premium_floor = form * 0.6
 

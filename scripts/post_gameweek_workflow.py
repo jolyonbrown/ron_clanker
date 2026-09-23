@@ -340,6 +340,21 @@ Examples:
                     print(f"   {line}")
         else:
             print("⚠️  Component calibration had issues (non-fatal)")
+
+        # Ensemble member scoring (ron_clanker-ptwr): these rows set the
+        # ML member's blend weight for the next prediction pass.
+        success, output = run_script(
+            'score_prediction_models.py',
+            args=['--gameweek', str(gameweek)],
+            description='Prediction model scoring'
+        )
+        if success:
+            print("✅ Prediction members scored")
+            for line in output.split('\n'):
+                if line.strip() and (line.startswith(str(gameweek)) or 'MODEL SCORES' in line):
+                    print(f"   {line}")
+        else:
+            print("⚠️  Prediction model scoring had issues (non-fatal)")
     else:
         print("\n⏭️  Skipping performance review (--skip-review)")
 
