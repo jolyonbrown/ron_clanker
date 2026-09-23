@@ -328,6 +328,36 @@ class PostGameweekCollector:
 
             logger.info(f"PostGWCollection: Found {len(standings)} managers in '{league_name}'")
 
+            # League ids, like entry ids, are reissued each season: in
+            # 2026-27 the configured id pointed at an unrelated league for
+            # five GWs and every rival feature tracked strangers. Ron must
+            # be a member of the league he is tracking.
+            if self.team_id and all(e['entry'] != int(self.team_id) for e in standings):
+                msg = (f"Ron (entry {self.team_id}) is NOT a member of league "
+                       f"{self.league_id} '{league_name}' — the league id was "
+                       f"probably reissued at season rollover. Check "
+                       f"/api/entry/{self.team_id}/ leagues and fix "
+                       f"FPL_LEAGUE_ID in .env.")
+                logger.error(f"PostGWCollection: {msg}")
+                self.stats['errors'].append(msg)
+                return False
+
+            # Keep the rival registry and chip usage current (the chip
+            # strategy reads them; nothing refreshed them after rollover)
+            try:
+                from intelligence.league_intel import LeagueIntelligenceService
+                svc = LeagueIntelligenceService(self.db)
+                for e in standings:
+                    svc.store_rival(e['entry'], e['player_name'], e['entry_name'],
+                                    self.league_id, gameweek)
+                    try:
+                        svc.store_chip_usage(
+                            e['entry'], svc.fetch_team_history(e['entry']).get('chips', []))
+                    except Exception as ce:
+                        logger.warning(f"PostGWCollection: chips for {e['entry']}: {ce}")
+            except Exception as re_:
+                logger.warning(f"PostGWCollection: rival registry refresh failed: {re_}")
+
             # Store each manager's standing
             for entry in standings:
                 try:
