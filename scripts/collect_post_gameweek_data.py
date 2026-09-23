@@ -258,7 +258,8 @@ class PostGameweekCollector:
                     gw.get('expected_goals', 0),
                     gw.get('expected_assists', 0),
                     gw.get('expected_goal_involvements', 0),
-                    gw.get('expected_goals_conceded', 0)
+                    gw.get('expected_goals_conceded', 0),
+                    gw.get('starts'),
                 ))
                 stored += 1
 
@@ -283,10 +284,10 @@ class PostGameweekCollector:
                 transfers_out, tackles, interceptions, clearances_blocks_interceptions,
                 recoveries, defensive_contribution_points,
                 expected_goals, expected_assists, expected_goal_involvements,
-                expected_goals_conceded
+                expected_goals_conceded, starts
             ) VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?, ?, ?, ?, ?
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
             )
         """
 

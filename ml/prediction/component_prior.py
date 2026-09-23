@@ -59,27 +59,44 @@ MIN_MINUTES = 500    # below this, per-90 rates are noise → price prior
 # HIS minutes, not the calendar.
 BLEND_PRIOR_MINUTES = 450   # per-90 rates (xG, xA, defcon, saves)
 BLEND_PRIOR_STARTS = 5      # per-start rates (bonus, yellows)
-BLEND_PRIOR_GAMES = 5       # start probability (per team fixture)
 TEAM_BLEND_PRIOR_GAMES = 6  # team GF/GA per game
+
+# Start probability (fitted 2026-09-23 on live GW1-5 with REAL lineup
+# starts, available players only, causal): prior = 1.1 x last season's
+# starts/38 (capped), updated with THIS season's recency-weighted starts
+# over every fixture the player was registered for — 0-minute rows count
+# as non-starts, so a regular who has vanished from the XI decays at
+# once. p = (K*prior + sum d^(age-1)*started) / (K + sum d^(age-1)).
+# Brier 0.173 -> 0.115 vs the old archive-floor/team-games blend; mean
+# calibration exact per GW. "Did he start last time" dominates — the
+# old nailed-when-fit floor (0.75) was the single worst component (501
+# player-GWs predicted 0.76, actual 0.43).
+START_PRIOR_SCALE = 1.1
+START_PRIOR_K = 0.5
+START_DECAY = 0.5
+START_PRIOR_UNKNOWN = 0.5   # no archive (new to the PL)
 # A player with no usable archive record needs this many current-season
 # minutes before his observed rates beat the price prior at all.
 CURRENT_MIN_MINUTES = 180
 
 # Per-category correction factors (ron_clanker-7u6u), multiplied into the
 # category's contribution AND its recorded breakdown value (so the
-# calibration loop measures RESIDUAL miscalibration). Defaults come from
-# the 2025-26 walk-forward (scripts/component_walkforward.py) steady
-# state — mid(6-19) and late(20-38) pooled ratios agreed within ~0.03 on
-# every corrected category. Overridable via
-# config/component_corrections.json. Goals/assists measured ~1.02 —
-# deliberately uncorrected. Starts are over-predicted (~0.87) but
-# attacking output per predicted start compensates; scaling shared
-# p_start would break goal/assist calibration, so p_start carries no
-# factor (see walk-forward notes in the mxuh bead).
+# calibration loop measures RESIDUAL miscalibration). Overridable via
+# config/component_corrections.json.
+#
+# Set 2026-09-23 from LIVE per-start calibration (GW1-5, real starts,
+# conditioned on the player starting, so p_start error cannot leak in):
+# bonus 0.94 -> 0.93, yellows ~0.86, defcon ~0.82, goals ~0.95,
+# assists ~0.97. Clean sheets are NOT corrected: team-level raw exp(-λ)
+# predicted a 0.254 CS rate vs 0.286 actual over 98 team-games (ratio
+# 1.13 ± 0.18) and last season's base rate was 0.255 — the walk-forward's
+# 0.85 came from a replay with flat team priors and no market blend.
+# The population-level under-performance the loop kept reporting was
+# start probability (fixed above), not these categories.
 DEFAULT_CORRECTIONS = {
-    'cs': 0.85,        # exp(-λ) on a mean λ over-states CS across mixed opponents
-    'defcon': 0.85,    # conservative vs live 2026-27 signal (~0.6, n=2)
-    'bonus': 0.85,
+    'cs': 1.0,
+    'defcon': 0.85,
+    'bonus': 0.93,
     'yellows': 0.85,
     'goals': 1.0,
     'assists': 1.0,
@@ -222,16 +239,17 @@ class ComponentColdStart:
     def _load_current_rates(self, before_gw: int) -> Dict[int, Dict]:
         """This season's per-player aggregates from completed GWs before
         `before_gw`, keyed by player_id. pgh rows are per FIXTURE (DGWs
-        give two rows), so 'starts' is a >=60-minute proxy — the FBref
-        collector (ron_clanker-7q90) will replace it with real lineups.
-        defensive_contribution_points holds the raw ACTION COUNT, not
-        the awarded points."""
+        give two rows). 'starts' is the real lineup start from FPL
+        history, falling back to a >=60-minute proxy on rows collected
+        before the column existed. defensive_contribution_points holds
+        the raw ACTION COUNT, not the awarded points."""
         rows = self.db.execute_query("""
             SELECT h.player_id,
                    COUNT(*)                              AS apps,
                    SUM(h.minutes)                        AS minutes,
-                   SUM(h.minutes >= 60)                  AS starts,
-                   SUM(CASE WHEN h.minutes >= 60 THEN h.minutes ELSE 0 END)
+                   SUM(COALESCE(h.starts, h.minutes >= 60) > 0) AS starts,
+                   SUM(CASE WHEN COALESCE(h.starts, h.minutes >= 60) > 0
+                            THEN h.minutes ELSE 0 END)
                                                          AS start_minutes,
                    SUM(h.expected_goals)                 AS xg,
                    SUM(h.expected_assists)               AS xa,
@@ -249,6 +267,43 @@ class ComponentColdStart:
         """, (before_gw,))
         return {r['player_id']: dict(r) for r in rows}
 
+    def _load_start_sequences(self, before_gw: int):
+        """Per-fixture start record for every completed fixture before
+        `before_gw`, as (age_in_gws, started) pairs.
+
+        Players with any pgh rows: their own rows, 0-minute rows included
+        (the collector fetches every player with season minutes, and FPL
+        history lists each fixture the player was registered for, so a
+        late arrival's sequence starts at his first registered fixture).
+        Players with no rows have never appeared: callers use the team's
+        fixture list, each counting as a non-start."""
+        per_player: Dict[int, list] = defaultdict(list)
+        for r in self.db.execute_query("""
+                SELECT player_id, gameweek,
+                       COALESCE(starts, minutes >= 60) AS started
+                FROM player_gameweek_history
+                WHERE gameweek < ?""", (before_gw,)):
+            per_player[r['player_id']].append(
+                (before_gw - r['gameweek'], 1 if r['started'] else 0))
+        per_team: Dict[int, list] = defaultdict(list)
+        for f in self.db.execute_query("""
+                SELECT event, team_h, team_a FROM fixtures
+                WHERE finished = 1 AND event < ?""", (before_gw,)):
+            for tid in (f['team_h'], f['team_a']):
+                per_team[tid].append((before_gw - f['event'], 0))
+        return per_player, per_team
+
+    @staticmethod
+    def _start_probability(prior: float, seq) -> float:
+        """Recency-weighted start probability (see START_* constants)."""
+        num = START_PRIOR_K * prior
+        den = START_PRIOR_K
+        for age, started in seq:
+            wt = START_DECAY ** (age - 1)
+            num += wt * started
+            den += wt
+        return min(0.95, max(0.0, num / den))
+
     def _current_team_rates(self, before_gw: int) -> Dict[int, Dict]:
         """This season's observed GF/GA per game by team_id."""
         gf, ga, n = defaultdict(float), defaultdict(float), defaultdict(int)
@@ -265,14 +320,16 @@ class ComponentColdStart:
                       'games': n[tid]} for tid in n}
 
     def _effective_history(self, p, cur: Optional[Dict],
-                           team_games: int) -> Optional[Dict]:
+                           start_seq=()) -> Optional[Dict]:
         """The per-player rate set the component math consumes, with
         this season's observations blended in.
 
-        Returns a dict carrying the archive fields _component_xp reads
-        plus precomputed role parameters (_p_start, _mps, _bonus_ps,
-        _yellows_ps) and '_w_current' for the breakdown. None = no
-        usable evidence either season → price prior.
+        `start_seq` is the player's (age, started) fixture record this
+        season (see _load_start_sequences). Returns a dict carrying the
+        archive fields _component_xp reads plus precomputed role
+        parameters (_p_start, _mps, _bonus_ps, _yellows_ps) and
+        '_w_current' for the breakdown. None = no usable evidence either
+        season → price prior.
         """
         h = self.hist.get(p['code'])
         archive_ok = bool(h and h.get('minutes', 0) >= MIN_MINUTES
@@ -280,23 +337,20 @@ class ComponentColdStart:
         cur_ok = bool(cur and cur['minutes'] >= CURRENT_MIN_MINUTES
                       and cur['starts'] > 0)
 
-        # Archive role parameters (the pre-ramp formulas, unchanged)
+        # Archive role parameters
         if archive_ok:
             a_starts, a_minutes = h['starts'], h['minutes']
             a_mps = min(90.0, a_minutes / a_starts)
-            a_p_start = min(0.95, a_starts / 38.0)
-            # Nailed-when-fit heuristic: heavy minutes per start with a
-            # real sample means absences were fitness/mid-season
-            # arrival, not selection.
-            if a_mps >= 80 and a_starts >= 10:
-                a_p_start = max(a_p_start, 0.75)
+            start_prior = min(0.95, START_PRIOR_SCALE * a_starts / 38.0)
+        else:
+            start_prior = START_PRIOR_UNKNOWN
+        p_start = self._start_probability(start_prior, start_seq)
 
         # Current-season role parameters
         if cur and cur['starts'] > 0:
             c_mps = min(90.0, cur['start_minutes'] / cur['starts'])
-            c_p_start = min(0.95, cur['starts'] / max(1, team_games))
         elif cur:
-            c_mps, c_p_start = 0.0, 0.0
+            c_mps = 0.0
 
         def per90(total, minutes):
             return (total or 0) / minutes * 90.0 if minutes else 0.0
@@ -304,7 +358,6 @@ class ComponentColdStart:
         if archive_ok and cur:
             w_m = cur['minutes'] / (cur['minutes'] + BLEND_PRIOR_MINUTES)
             w_s = cur['starts'] / (cur['starts'] + BLEND_PRIOR_STARTS)
-            w_g = team_games / (team_games + BLEND_PRIOR_GAMES)
             eff = dict(h)
             eff['expected_goals_per_90'] = (
                 (1 - w_m) * float(h.get('expected_goals_per_90') or 0)
@@ -321,8 +374,7 @@ class ComponentColdStart:
             # Volume evidence for the low-xG shrink accumulates
             eff['expected_goals'] = (float(h.get('expected_goals') or 0)
                                      + float(cur['xg'] or 0))
-            eff['_p_start'] = ((1 - w_g) * a_p_start
-                               + w_g * (cur['starts'] / max(1, team_games)))
+            eff['_p_start'] = p_start
             eff['_mps'] = ((1 - w_s) * a_mps + w_s * c_mps
                            if cur['starts'] > 0 else a_mps)
             eff['_bonus_ps'] = ((1 - w_s) * (h.get('bonus') or 0) / a_starts
@@ -337,7 +389,7 @@ class ComponentColdStart:
 
         if archive_ok:
             eff = dict(h)
-            eff['_p_start'] = a_p_start
+            eff['_p_start'] = p_start
             eff['_mps'] = a_mps
             eff['_bonus_ps'] = (h.get('bonus') or 0) / a_starts
             eff['_yellows_ps'] = (h.get('yellow_cards') or 0) / a_starts
@@ -359,7 +411,7 @@ class ComponentColdStart:
                     per90(cur['dc_actions'], cur['minutes']),
                 'saves_per_90': per90(cur['saves'], cur['minutes']),
                 'bonus': cur['bonus'], 'yellow_cards': cur['yellows'],
-                '_p_start': c_p_start,
+                '_p_start': p_start,
                 '_mps': c_mps,
                 '_bonus_ps': (cur['bonus'] / cur['starts']
                               if cur['starts'] else 0.0),
@@ -429,6 +481,7 @@ class ComponentColdStart:
         """)
 
         cur_rates = self._load_current_rates(gameweek)
+        seq_player, seq_team = self._load_start_sequences(gameweek)
 
         predictions: Dict[int, float] = {}
         breakdowns: Dict[int, Dict] = {}
@@ -441,9 +494,9 @@ class ComponentColdStart:
             if fc is None:
                 predictions[p['id']] = 0.0     # blank GW
                 continue
-            team_games = cur_team.get(p['team_id'], {}).get('games', 0)
-            eff = self._effective_history(p, cur_rates.get(p['id']),
-                                          team_games)
+            seq = (seq_player.get(p['id'])
+                   or seq_team.get(p['team_id'], ()))
+            eff = self._effective_history(p, cur_rates.get(p['id']), seq)
             if eff is None:
                 needs_prior.append((p, fc))
             elif eff['_mode'] == 'current':
@@ -691,14 +744,19 @@ class ComponentColdStart:
 
         xp *= fc['venue']
 
+        avail = 1.0
         chance = p['chance_of_playing_next_round']
         if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
-            xp *= max(0, min(100, chance)) / 100.0
+            avail = max(0, min(100, chance)) / 100.0
+        xp *= avail
 
         xp = max(0.0, xp)
 
         if breakdown is not None:
             breakdown.update({
+                # category values below are PRE-availability; the
+                # calibration loop multiplies by avail (xp already has it)
+                'avail': round(avail, 3),
                 'w_current': round(h.get('_w_current', 0.0), 3),
                 'p_start': round(p_start, 4),
                 'p60': round(p60, 4),

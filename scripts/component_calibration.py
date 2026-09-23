@@ -48,7 +48,7 @@ def _actuals_for_gw(db: Database, gameweek: int) -> dict:
     rows = db.execute_query("""
         SELECT h.player_id, p.element_type,
                SUM(h.minutes)        AS minutes,
-               SUM(h.minutes >= 60)  AS starts,
+               SUM(COALESCE(h.starts, h.minutes >= 60) > 0) AS starts,
                SUM(h.goals_scored)   AS goals,
                SUM(h.assists)        AS assists,
                SUM(h.clean_sheets)   AS cs,
@@ -122,6 +122,10 @@ def calibrate_gameweek(db: Database, gameweek: int) -> list:
                 continue
             if cat != 'xp' and d.get('mode') == 'price':
                 continue  # price-prior players carry no category detail
+            if cat != 'xp':
+                # category values are stored pre-availability (xp is
+                # post); breakdowns before 2026-09-23 carry no 'avail'
+                pred = pred * d.get('avail', 1.0)
             if cat == 'defcon' and et == 1:
                 continue
             if cat == 'conceded2' and et not in (1, 2):

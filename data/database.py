@@ -34,6 +34,10 @@ class Database:
             ("players", "penalties_order", "ALTER TABLE players ADD COLUMN penalties_order INTEGER"),
             ("players", "corners_and_indirect_freekicks_order", "ALTER TABLE players ADD COLUMN corners_and_indirect_freekicks_order INTEGER"),
             ("players", "direct_freekicks_order", "ALTER TABLE players ADD COLUMN direct_freekicks_order INTEGER"),
+            # Real lineup starts from FPL element-summary history (NULL on
+            # rows collected before 2026-09-23 unless backfilled) — the
+            # minutes>=60 proxy conflates non-starts with early subs.
+            ("player_gameweek_history", "starts", "ALTER TABLE player_gameweek_history ADD COLUMN starts INTEGER"),
         ]
         with self.get_connection() as conn:
             for table, column, sql in migrations:

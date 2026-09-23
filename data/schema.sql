@@ -249,6 +249,7 @@ CREATE TABLE IF NOT EXISTS player_gameweek_history (
     expected_assists REAL DEFAULT 0,
     expected_goal_involvements REAL DEFAULT 0,
     expected_goals_conceded REAL DEFAULT 0,
+    starts INTEGER,                              -- real lineup start (FPL history), NULL if not collected
     total_points INTEGER DEFAULT 0,
     value INTEGER,
     selected INTEGER,
