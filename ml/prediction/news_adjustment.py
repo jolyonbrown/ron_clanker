@@ -12,6 +12,8 @@ This adds "football common sense" to pure statistical predictions by:
 """
 
 import logging
+
+from ml.prediction.availability import availability_factor, deadlines_for
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 
@@ -76,10 +78,12 @@ class NewsAwarePredictionAdjuster:
             chunk = ids[i:i + 500]
             for r in self.db.execute_query(f"""
                     SELECT id, web_name, now_cost, selected_by_percent, form,
-                           status, chance_of_playing_next_round
+                           status, chance_of_playing_next_round, news
                     FROM players WHERE id IN ({','.join('?' * len(chunk))})
                     """, tuple(chunk)):
                 info[r['id']] = r
+
+        gw_deadline, next_deadline = deadlines_for(self.db, gameweek)
 
         for player_id, base_prediction in predictions.items():
             p = info.get(player_id)
@@ -105,14 +109,15 @@ class NewsAwarePredictionAdjuster:
             reason = []
 
             if apply_fpl_status:
-                if fpl_status in ('u', 's', 'n'):
-                    adjustment_factor *= 0.0
-                    reason.append(f"FPL API: {fpl_status.upper()} (unavailable)")
-                elif fpl_status in ('i', 'd') and chance_of_playing is not None:
-                    # Same treatment as the component prior, so blended
-                    # members agree on availability
-                    adjustment_factor *= max(0, min(100, chance_of_playing)) / 100.0
-                    reason.append(f"FPL API: {fpl_status.upper()} {chance_of_playing}% chance")
+                # Same gameweek-aware rule as the component prior, so the
+                # blended members agree on availability
+                avail = availability_factor(
+                    fpl_status, chance_of_playing, p.get('news'),
+                    gw_deadline, next_deadline)
+                if avail != 1.0:
+                    adjustment_factor *= avail
+                    reason.append(f"FPL API: {fpl_status.upper()} "
+                                  f"{chance_of_playing}% -> x{avail:.2f} for GW{gameweek}")
 
             # PRIORITY 2: News intelligence (only if FPL API doesn't say unavailable)
             if player_intel and fpl_status not in ['u', 's']:

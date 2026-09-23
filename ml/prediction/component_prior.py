@@ -30,6 +30,8 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, Optional
 
+from ml.prediction.availability import availability_factor, deadlines_for
+
 logger = logging.getLogger('ron_clanker.component_prior')
 
 project_root = Path(__file__).parent.parent.parent
@@ -474,7 +476,7 @@ class ComponentColdStart:
 
         players = self.db.execute_query("""
             SELECT id, code, web_name, element_type, team_id, now_cost,
-                   status, chance_of_playing_next_round, penalties_order,
+                   status, chance_of_playing_next_round, news, penalties_order,
                    corners_and_indirect_freekicks_order,
                    direct_freekicks_order
             FROM players WHERE status != 'u'
@@ -482,6 +484,15 @@ class ComponentColdStart:
 
         cur_rates = self._load_current_rates(gameweek)
         seq_player, seq_team = self._load_start_sequences(gameweek)
+
+        # Availability for THIS gameweek (chance of playing describes the
+        # next round only; later GWs read return dates from the news)
+        gw_deadline, next_deadline = deadlines_for(self.db, gameweek)
+        players = [dict(p) for p in players]
+        for p in players:
+            p['_avail'] = availability_factor(
+                p['status'], p['chance_of_playing_next_round'], p['news'],
+                gw_deadline, next_deadline)
 
         predictions: Dict[int, float] = {}
         breakdowns: Dict[int, Dict] = {}
@@ -744,10 +755,7 @@ class ComponentColdStart:
 
         xp *= fc['venue']
 
-        avail = 1.0
-        chance = p['chance_of_playing_next_round']
-        if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
-            avail = max(0, min(100, chance)) / 100.0
+        avail = p.get('_avail', 1.0)
         xp *= avail
 
         xp = max(0.0, xp)
@@ -831,8 +839,6 @@ class ComponentColdStart:
 
         xp *= fc['venue']
 
-        chance = p['chance_of_playing_next_round']
-        if chance is not None and p['status'] in ('i', 'd', 's', 'n'):
-            xp *= max(0, min(100, chance)) / 100.0
+        xp *= p.get('_avail', 1.0)
 
         return max(0.0, xp)

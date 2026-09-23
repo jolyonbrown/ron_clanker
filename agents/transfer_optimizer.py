@@ -107,13 +107,24 @@ class TransferOptimizer:
         """Get the minimum gain per GW threshold for a specific position."""
         return self.thresholds.get(position, self.thresholds.get(0, 2.0))
 
+    FORCED_LOOKAHEAD = 4    # upcoming GWs checked for a forced sale
+    FORCED_MIN_MISSED = 3   # ... of which the player must miss this many
+
     def identify_unavailable_players(self, current_team: List[Dict]) -> List[Dict]:
         """
         Identify players in squad who are unavailable and MUST be transferred out.
 
         A player is considered unavailable if:
         - status is 'n' (not available) or 'u' (unknown/left club)
-        - chance_of_playing_next_round is 0
+        - chance_of_playing_next_round is 0 AND he is expected to miss at
+          least FORCED_MIN_MISSED of the next FORCED_LOOKAHEAD gameweeks
+          (return dates parsed from the FPL news, see
+          ml/prediction/availability.py)
+
+        A player out for just one or two GWs is NOT forced: whether to
+        sell him is a normal horizon-xP decision, and the predictions
+        already carry his return. (GW5 2026-27 force-sold Foden,
+        "Suspended until 17 Oct", when he was due back for GW7.)
 
         These are "forced transfers" - any available replacement is better than 0 points.
 
@@ -121,6 +132,20 @@ class TransferOptimizer:
             List of unavailable player dicts with their details
         """
         unavailable = []
+        from datetime import datetime, timezone
+        from ml.prediction.availability import misses_gameweeks
+        upcoming = []
+        try:
+            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+            upcoming = [
+                datetime.fromisoformat(r['deadline_time'].replace('Z', '+00:00'))
+                for r in self.db.execute_query(
+                    "SELECT deadline_time FROM gameweeks WHERE deadline_time > ? "
+                    "ORDER BY deadline_time LIMIT ?",
+                    (now, self.FORCED_LOOKAHEAD))]
+        except Exception as e:
+            logger.warning(f"TransferOptimizer: deadline lookup failed ({e}) — "
+                           f"treating every 0%-chance player as forced")
 
         for player in current_team:
             player_id = player.get('player_id')
@@ -150,10 +175,16 @@ class TransferOptimizer:
                 if p.get('news'):
                     reason += f" - {p['news'][:50]}..."
             elif cop is not None and cop == 0:
-                is_unavailable = True
-                reason = f"0% chance of playing"
-                if p.get('news'):
-                    reason += f" - {p['news'][:50]}..."
+                missed = (misses_gameweeks(status, cop, p.get('news'), upcoming)
+                          if upcoming else self.FORCED_LOOKAHEAD)
+                if missed >= self.FORCED_MIN_MISSED:
+                    is_unavailable = True
+                    reason = f"0% chance, out for {missed}+ of next {self.FORCED_LOOKAHEAD} GWs"
+                    if p.get('news'):
+                        reason += f" - {p['news'][:50]}..."
+                elif self.verbose:
+                    print(f"   ⏳ {p['web_name']}: out short-term ({missed} GW) — "
+                          f"not forced; horizon xP decides ({p.get('news')})")
 
             if is_unavailable:
                 unavailable.append({
