@@ -305,12 +305,17 @@ class DecisionSynthesisEngine:
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (gameweek, player_id, model)
                 )""")
-            self.db.execute_many(
-                "INSERT OR REPLACE INTO prediction_shadow "
-                "(gameweek, player_id, model, xp) VALUES (?, ?, ?, ?)",
-                [(gameweek, pid, model, float(xp))
-                 for model, preds in members.items()
-                 for pid, xp in preds.items()])
+            with self.db.get_connection() as conn:
+                for model in members:
+                    conn.execute("DELETE FROM prediction_shadow "
+                                 "WHERE gameweek = ? AND model = ?", (gameweek, model))
+                conn.executemany(
+                    "INSERT INTO prediction_shadow "
+                    "(gameweek, player_id, model, xp) VALUES (?, ?, ?, ?)",
+                    [(gameweek, pid, model, float(xp))
+                     for model, preds in members.items()
+                     for pid, xp in preds.items()])
+                conn.commit()
         except Exception as e:
             logger.warning(f"DecisionSynthesis: shadow store failed: {e}")
 
@@ -572,12 +577,21 @@ class DecisionSynthesisEngine:
     def _store_predictions(self, predictions: Dict[int, float], gameweek: int):
         """Store ML predictions to database (single batched write —
         one connection per row took >2 minutes per gameweek)."""
+        # The GW's snapshot is REPLACED, not upserted: per-row upserts left
+        # every player who dropped out of the prediction query (left the
+        # league, status 'u') holding his last prediction — 61 departed
+        # players still carried GW6+ xP up to 4.4 in Sep 2026, visible to
+        # TC market-max and wildcard builds.
         try:
-            self.db.execute_many("""
-                INSERT OR REPLACE INTO player_predictions
-                (player_id, gameweek, predicted_points, model_version)
-                VALUES (?, ?, ?, 'synthesis_v1')
-            """, [(pid, gameweek, xp) for pid, xp in predictions.items()])
+            with self.db.get_connection() as conn:
+                conn.execute("DELETE FROM player_predictions WHERE gameweek = ?",
+                             (gameweek,))
+                conn.executemany("""
+                    INSERT INTO player_predictions
+                    (player_id, gameweek, predicted_points, model_version)
+                    VALUES (?, ?, ?, 'synthesis_v1')
+                """, [(pid, gameweek, xp) for pid, xp in predictions.items()])
+                conn.commit()
             logger.info(f"DecisionSynthesis: Stored {len(predictions)} predictions to database")
         except Exception as e:
             logger.warning(f"DecisionSynthesis: Failed to store predictions: {e}")

@@ -605,7 +605,13 @@ class ComponentColdStart:
     def _store_breakdowns(self, gameweek: int, breakdowns: Dict[int, Dict]):
         """Persist per-player category decompositions for the calibration
         loop (ron_clanker-7u6u). Re-predicting a GW overwrites, so a
-        completed GW holds the last pre-deadline snapshot."""
+        completed GW holds the last pre-deadline snapshot — writes after
+        the GW's deadline are refused (they would calibrate with
+        hindsight)."""
+        from datetime import datetime, timezone
+        deadline, _ = deadlines_for(self.db, gameweek)
+        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+            return
         try:
             self.db.execute_update("""
                 CREATE TABLE IF NOT EXISTS component_breakdown (
@@ -615,11 +621,17 @@ class ComponentColdStart:
                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
                     PRIMARY KEY (gameweek, player_id)
                 )""")
-            self.db.execute_many(
-                "INSERT OR REPLACE INTO component_breakdown "
-                "(gameweek, player_id, data) VALUES (?, ?, ?)",
-                [(gameweek, pid, json.dumps(bd))
-                 for pid, bd in breakdowns.items()])
+            with self.db.get_connection() as conn:
+                # replace the GW's snapshot: departed players must not
+                # keep a stale breakdown the calibration loop would score
+                conn.execute("DELETE FROM component_breakdown WHERE gameweek = ?",
+                             (gameweek,))
+                conn.executemany(
+                    "INSERT INTO component_breakdown "
+                    "(gameweek, player_id, data) VALUES (?, ?, ?)",
+                    [(gameweek, pid, json.dumps(bd))
+                     for pid, bd in breakdowns.items()])
+                conn.commit()
         except Exception as e:
             logger.warning(f"ComponentColdStart: breakdown store failed: {e}")
 
