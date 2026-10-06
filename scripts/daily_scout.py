@@ -18,7 +18,6 @@ from agents.scout import ScoutAgent
 from data.database import Database
 from notifications.slack import SlackNotifier
 import logging
-import os
 
 logger = logging.getLogger('ron_clanker.daily_scout')
 
@@ -141,16 +140,15 @@ async def main():
     print(f"Duration: {duration:.1f} seconds")
     print(f"Status: SUCCESS")
 
-    # Send Telegram notification (if configured and enabled)
-    if os.getenv('TELEGRAM_NOTIFICATIONS_ENABLED', 'true').lower() == 'true':
-        try:
-            lines = [f"Scout report: {len(intelligence)} item(s)"]
-            lines += [f"  {k}: {v}" for k, v in (by_type or {}).items()]
-            for item in (intelligence or [])[:3]:
-                lines.append(f"  - {str(item)[:140]}")
-            SlackNotifier().send_ops("\n".join(lines), context="daily-scout")
-        except Exception as e:
-            logger.warning(f"Failed to send ops notification: {e}")
+    # Ops summary (log-only unless SLACK_OPS_WEBHOOK_URL is set)
+    try:
+        lines = [f"Scout report: {len(intelligence)} item(s)"]
+        lines += [f"  {k}: {v}" for k, v in (by_type or {}).items()]
+        for item in (intelligence or [])[:3]:
+            lines.append(f"  - {str(item)[:140]}")
+        SlackNotifier().send_ops("\n".join(lines), context="daily-scout")
+    except Exception as e:
+        logger.warning(f"Failed to send ops notification: {e}")
 
     return 0
 
