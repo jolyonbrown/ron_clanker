@@ -1,121 +1,71 @@
 """
 Data Collection Agent - Maggie
 
-Maggie is Ron Clanker's data specialist. She fetches all FPL data from the API,
-caches it appropriately, and publishes events when data is updated.
+Maggie is Ron Clanker's data specialist. She fetches all FPL data from the
+API and provides a clean interface for other agents to access it.
 
 Responsibilities:
 - Fetch player, team, fixture, and gameweek data from FPL API
-- Cache data in Redis to minimize API calls
-- Publish events when data is refreshed
-- Provide clean interface for other agents to access FPL data
+- Cache responses in-process for the life of one run (a run makes a
+  handful of calls; the old Redis cache served bootstrap data up to 6h
+  old to the pre-deadline pipeline, and failed silently when Redis was
+  down)
 """
 
 import asyncio
 import json
 import logging
+import time
 from typing import Dict, List, Any, Optional
 from datetime import datetime, timedelta
 import aiohttp
-import redis.asyncio as redis
-
-from infrastructure.events import Event, EventType, EventPriority
 
 logger = logging.getLogger(__name__)
-
-# Import EventBus optionally (for standalone usage)
-try:
-    from infrastructure.event_bus import EventBus
-except ImportError:
-    EventBus = None
 
 
 class DataCollector:
     """
     Maggie - The Data Collection Agent
 
-    Fetches and caches FPL data, providing a single source of truth
-    for all other agents.
+    Fetches FPL data, providing a single source of truth for other agents.
     """
 
     FPL_API_BASE = "https://fantasy.premierleague.com/api"
 
-    # Cache TTLs (time to live)
-    CACHE_TTL_BOOTSTRAP = 6 * 3600  # 6 hours (data changes max twice daily)
-    CACHE_TTL_FIXTURES = 12 * 3600  # 12 hours (fixtures rarely change)
-    CACHE_TTL_PLAYER_DETAIL = 24 * 3600  # 24 hours (historical data)
-    CACHE_TTL_LIVE = 60  # 1 minute (during matches, data is live)
+    # In-process cache TTLs (seconds)
+    CACHE_TTL_BOOTSTRAP = 6 * 3600
+    CACHE_TTL_FIXTURES = 12 * 3600
+    CACHE_TTL_PLAYER_DETAIL = 24 * 3600
+    CACHE_TTL_LIVE = 60
 
-    def __init__(
-        self,
-        redis_client: Optional[redis.Redis] = None,
-        redis_url: str = "redis://localhost:6379",
-        event_bus: Optional['EventBus'] = None
-    ):
-        """
-        Initialize Data Collector.
-
-        Args:
-            redis_client: Redis client for caching (optional)
-            redis_url: Redis connection URL
-            event_bus: Event bus for publishing data updates (optional)
-        """
-        self.redis_client = redis_client
-        self.redis_url = redis_url
-        self.event_bus = event_bus
+    def __init__(self):
         self.last_updated = None
         self._session: Optional[aiohttp.ClientSession] = None
+        self._cache: Dict[str, tuple] = {}   # key -> (expires_at, data)
 
     async def _ensure_session(self):
         """Ensure aiohttp session exists."""
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
 
-    async def _ensure_redis(self):
-        """Ensure Redis client is connected."""
-        if self.redis_client is None:
-            self.redis_client = await redis.from_url(
-                self.redis_url,
-                encoding="utf-8",
-                decode_responses=True
-            )
-
     async def close(self):
         """Close connections."""
         if self._session and not self._session.closed:
             await self._session.close()
-        if self.redis_client:
-            await self.redis_client.close()
 
     # ========================================================================
     # CACHING UTILITIES
     # ========================================================================
 
     async def _get_cached(self, key: str) -> Optional[Dict[str, Any]]:
-        """Get data from Redis cache."""
-        try:
-            await self._ensure_redis()
-            cached = await self.redis_client.get(key)
-            if cached:
-                logger.debug(f"Cache HIT for {key}")
-                return json.loads(cached)
-            logger.debug(f"Cache MISS for {key}")
-        except Exception as e:
-            logger.warning(f"Cache read error for {key}: {e}")
+        hit = self._cache.get(key)
+        if hit and hit[0] > time.monotonic():
+            logger.debug(f"Cache HIT for {key}")
+            return hit[1]
         return None
 
     async def _set_cached(self, key: str, data: Dict[str, Any], ttl: int):
-        """Store data in Redis cache with TTL."""
-        try:
-            await self._ensure_redis()
-            await self.redis_client.setex(
-                key,
-                ttl,
-                json.dumps(data)
-            )
-            logger.debug(f"Cached {key} for {ttl}s")
-        except Exception as e:
-            logger.warning(f"Cache write error for {key}: {e}")
+        self._cache[key] = (time.monotonic() + ttl, data)
 
     # ========================================================================
     # CORE DATA FETCHING
@@ -595,33 +545,7 @@ class DataCollector:
             'updated_at': self.last_updated
         }
 
-        # Publish event if event bus is connected
-        if self.event_bus:
-            await self._publish_data_updated_event(result)
-
         return result
-
-    async def _publish_data_updated_event(self, data: Dict[str, Any]):
-        """Publish DATA_UPDATED event to notify other agents."""
-        try:
-            event = Event(
-                event_type=EventType.DATA_UPDATED,
-                payload={
-                    'num_players': len(data['players']),
-                    'num_teams': len(data['teams']),
-                    'num_fixtures': len(data['fixtures']),
-                    'current_gameweek': data['current_gameweek']['id'] if data['current_gameweek'] else None,
-                    'updated_at': data['updated_at'].isoformat()
-                },
-                priority=EventPriority.NORMAL,
-                source='maggie'
-            )
-
-            await self.event_bus.publish(event)
-            logger.info("Published DATA_UPDATED event")
-
-        except Exception as e:
-            logger.warning(f"Failed to publish event: {e}")
 
     async def update_player_details(
         self,

@@ -53,7 +53,6 @@ def load_config() -> Dict[str, Any]:
     # Database
     config['db_password'] = os.getenv('DB_PASSWORD', '')
     config['postgres_url'] = os.getenv('POSTGRES_URL', '')
-    config['redis_url'] = os.getenv('REDIS_URL', 'redis://localhost:6379')
 
     # FPL API
     config['fpl_api_url'] = os.getenv('FPL_API_URL', 'https://fantasy.premierleague.com/api')
