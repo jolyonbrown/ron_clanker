@@ -57,7 +57,10 @@ SEASON = '2025-26'
 
 
 def main() -> int:
-    db = Database()
+    # --db PATH: build into a backtest copy of the season archive instead
+    # of the live DB (after rollover the live DB holds the next season)
+    db_path = sys.argv[sys.argv.index('--db') + 1] if '--db' in sys.argv else None
+    db = Database(db_path) if db_path else Database()
 
     with db.get_connection() as conn:
         for stmt in SCHEMA.strip().split(';'):

@@ -32,7 +32,23 @@ from backtest.scoring import Pick, PlayerGW
 
 logger = logging.getLogger('ron_clanker.backtest.data')
 
-DEFAULT_DB = Path(__file__).resolve().parent.parent / 'data' / 'ron_clanker.db'
+_DATA = Path(__file__).resolve().parent.parent / 'data'
+
+
+def season_db(season: str = '2025-26') -> Path:
+    """The season's archived database (latest snapshot), falling back to
+    the live DB. Backtests replay a COMPLETED season; after a rollover
+    the live DB holds the new season (2026-27 broke every backtest by
+    defaulting to it)."""
+    built = _DATA / 'backtest' / f'ron_clanker_{season}_backtest.db'
+    if built.exists():
+        # archive copy + season_team_history (scripts/build_backtest_db.sh)
+        return built
+    snaps = sorted((_DATA / 'archives').glob(f'{season}_*/ron_clanker_{season}.db'))
+    return snaps[-1] if snaps else _DATA / 'ron_clanker.db'
+
+
+DEFAULT_DB = season_db('2025-26')
 
 
 @dataclass(frozen=True)

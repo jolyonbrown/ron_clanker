@@ -246,3 +246,4 @@ data/.deadline_scheduler_state.json
 # Pipeline completion markers (runtime state) and rotated logs
 data/.pipeline_complete_*.json
 logs/*.log.gz
+data/backtest/
