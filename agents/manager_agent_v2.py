@@ -1897,7 +1897,12 @@ Captain: {captain['web_name']}
                     current_gw=gameweek,
                     free_transfers=free_transfers,
                     bank=bank,
-                    horizon=6,  # Extended planning horizon
+                    # 8, not 6: on the 2025-26 replay a longer horizon made
+                    # fewer, more durable transfers and scored more
+                    # (chipless 1648 -> 1677, h10 1697; with chips 1720 ->
+                    # 1807). Short horizons chase fixture swings that noisy
+                    # predictions can't call. Single-season evidence.
+                    horizon=8,
                     ron_entry_id=self.config.get('team_id'),
                     league_id=self.config.get('league_id'),
                     strategy_context=getattr(self, '_current_strategy', None)
@@ -1930,7 +1935,7 @@ Captain: {captain['web_name']}
                             'now_cost': int(t.player_in_price * 10),
                             'element_type': t.position  # Same position as player out
                         },
-                        'reasoning': f"+{t.total_gain:.1f}pts over 4 GWs ({t.avg_gain_per_gw:.1f}/GW)",
+                        'reasoning': f"+{t.total_gain:.1f}pts over {len(t.gw_predictions)} GWs ({t.avg_gain_per_gw:.1f}/GW)",
                         'total_gain': t.total_gain,
                         'avg_gain_per_gw': t.avg_gain_per_gw
                     }

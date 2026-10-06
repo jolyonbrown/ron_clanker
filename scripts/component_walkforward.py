@@ -124,6 +124,8 @@ class WalkForwardPrior(ComponentColdStart):
         self.db = db
         self.hist = hist
         self.corrections = corrections or self._load_corrections()
+        # replaying a finished season: every deadline is in the past
+        self.enforce_deadline_guard = False
         self.config = {'manager_changes': {},
                        'promoted': {'att': 1.05, 'def': 1.75},
                        'promoted_teams': {}}

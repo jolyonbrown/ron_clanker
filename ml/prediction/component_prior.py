@@ -610,7 +610,8 @@ class ComponentColdStart:
         hindsight)."""
         from datetime import datetime, timezone
         deadline, _ = deadlines_for(self.db, gameweek)
-        if deadline is not None and datetime.now(timezone.utc) >= deadline:
+        if (getattr(self, 'enforce_deadline_guard', True) and deadline is not None
+                and datetime.now(timezone.utc) >= deadline):
             return
         try:
             self.db.execute_update("""
