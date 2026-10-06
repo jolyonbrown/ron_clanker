@@ -73,6 +73,10 @@ class EventBus:
 
         except Exception as e:
             logger.error(f"Failed to connect to Redis: {e}")
+            # from_url() succeeded before the failing ping: clear it, or
+            # callers would treat a dead client as connected
+            self.redis_client = None
+            self.pubsub = None
             raise
 
     async def disconnect(self) -> None:
@@ -103,7 +107,10 @@ class EventBus:
             Number of subscribers that received the message
         """
         if not self.redis_client:
-            raise RuntimeError("EventBus not connected. Call connect() first.")
+            # Degraded mode (Redis unreachable at start): drop the event
+            # rather than fail the caller's decision path.
+            logger.warning(f"EventBus not connected — dropping {event.event_type.value}")
+            return 0
 
         channel = self._get_channel_name(event.event_type)
         message = event.to_json()

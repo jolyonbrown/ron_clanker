@@ -263,7 +263,7 @@ class _BacktestTransferOptimizer(TransferOptimizer):
 class LiveOptimizerStrategy(Strategy):
     name = 'live-optimizer'
 
-    def __init__(self, provider: HistoricalDataProvider, horizon: int = 4,
+    def __init__(self, provider: HistoricalDataProvider, horizon: int = 8,
                  shrink_predictions: bool = False,
                  two_stage: bool = False,
                  captain_mode: str = 'xp'):
@@ -546,7 +546,7 @@ class LiveOptimizerWithChipsStrategy(LiveOptimizerStrategy):
 
     name = 'live-optimizer+chips'
 
-    def __init__(self, provider: HistoricalDataProvider, horizon: int = 4,
+    def __init__(self, provider: HistoricalDataProvider, horizon: int = 8,
                  shrink_predictions: bool = True,
                  shrink_chip_ev: bool = False,
                  two_stage: bool = True,

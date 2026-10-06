@@ -72,9 +72,20 @@ class BaseAgent(ABC):
             return
 
         try:
-            # Connect to event bus if not already connected
+            # Connect to event bus if not already connected. The bus is NOT
+            # on the decision path (the pipeline calls agents directly), so
+            # an unreachable Redis must not stop Ron from picking a team:
+            # in Oct 2026 the Docker daemon hosting ron_redis was down after
+            # a crash and the GW6 selection failed on this connect.
             if not self.event_bus.redis_client:
-                await self.event_bus.connect()
+                try:
+                    await self.event_bus.connect()
+                except Exception as e:
+                    logger.warning(
+                        f"{self.agent_name}: event bus unavailable ({e}) — "
+                        f"running WITHOUT it (events dropped, decisions unaffected)")
+                    self._running = True
+                    return
 
             # Set up subscriptions (defined by subclass)
             await self.setup_subscriptions()
