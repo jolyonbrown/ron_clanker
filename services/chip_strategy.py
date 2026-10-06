@@ -227,10 +227,21 @@ class ChipStrategyService:
             transfers_needed=transfers_needed,
         )
 
-        chip_statuses = {
-            c.definition.name: c
-            for c in self.availability.get_available_chips(team_id, gameweek)
-        }
+        # FPL defines one instance of each chip PER HALF (bboost 1-19 and
+        # 20-38, ...). Keyed by name alone, the second-half instance
+        # overwrote the first-half one, so every first-half decision
+        # measured expiry against GW38: the end-of-window forced play
+        # could never fire, the hold premium assumed a 20-week runway,
+        # and chips_available counted zero — first-half BB/TC/FH expired
+        # unused (2025-26 replay; and 2026-27 live until 2026-10-06).
+        # Keep the instance that is playable NOW.
+        all_statuses = self.availability.get_available_chips(team_id, gameweek)
+        chip_statuses = {}
+        for c in all_statuses:
+            prev = chip_statuses.get(c.definition.name)
+            if prev is None or (c.available_now and not prev.available_now):
+                chip_statuses[c.definition.name] = c
+        chips_available = sum(1 for c in all_statuses if c.available_now)
 
         decisions: Dict[str, ChipDecision] = {}
         for chip_name, plan in plans.items():
@@ -242,7 +253,7 @@ class ChipStrategyService:
                 status=status,
                 plan=plan,
                 current_gw=gameweek,
-                chips_available=len([c for c in chip_statuses.values() if c.available_now]),
+                chips_available=chips_available,
             )
         return decisions
 
@@ -620,7 +631,21 @@ class ChipStrategyService:
         play_now = False
         reason_bits: List[str] = []
 
-        if forced:
+        if forced and chip_name in TRANSFER_CHIPS and \
+                ev_now < CHIP_EV_FLOOR.get(chip_name, 0.0):
+            # A forced Free Hit / Wildcard is NOT free: a one-GW (or full)
+            # rebuild on a low-uplift week is fifteen simultaneous argmax
+            # bets and realises below its claim (winner's curse). 2025-26
+            # replay: the forced GW19 Free Hit scored -8 vs keeping the
+            # squad. Let it lapse unless it clears the floor; team chips
+            # (BB/TC) can only add points, so they are still forced.
+            play_now = False
+            reason_bits.append(
+                f"Expiring but EV {ev_now:.1f} below floor "
+                f"{CHIP_EV_FLOOR[chip_name]:.0f} — transfer chips are not "
+                f"forced (rebuild on a flat week loses on average)"
+            )
+        elif forced:
             play_now = ev_now > 0
             reason_bits.append(
                 f"FORCED: {chips_available} chips, only {gws_remaining} GWs left"
