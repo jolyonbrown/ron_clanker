@@ -900,16 +900,15 @@ class RonManager(BaseAgent):
             player['is_vice_captain'] = False
             player['multiplier'] = 1
 
-        # Calculate captain scores for all starting XI players
-        captain_scores = []
-        for player in starting_xi:
-            score = self._calculate_captain_score(player, gameweek)
-            captain_scores.append((player, score))
-            logger.debug(
-                f"Ron: Captain candidate: {player.get('web_name', '?')} "
-                f"({['', 'GK', 'DEF', 'MID', 'FWD'][player.get('element_type', 0)]}) "
-                f"xP={player.get('xP', 0):.2f}, captain_score={score:.2f}"
-            )
+        # Armband = highest xP starter, vice = second. The xP is already
+        # fixture-, availability- and start-probability-aware, so the
+        # heuristic stack in ml/captain_scoring.py (FDR multiplier,
+        # minutes penalty, ceiling bonus) double-counted it. 2025-26
+        # backtest: plain top-xP 1782 vs heuristics 1775 (armband regret
+        # 191 vs 199). 2026-27 GW3/GW4 the heuristics overrode ~1 xP edges
+        # (Guéhi 6.68, Szoboszlai 5.55) to captain Bruno: 2 + 2 pts vs 8 + 3.
+        captain_scores = [(player, player.get('xP', 0.0) or 0.0)
+                          for player in starting_xi]
 
         # Sort by captain score (highest first)
         captain_scores.sort(key=lambda x: x[1], reverse=True)
@@ -921,7 +920,7 @@ class RonManager(BaseAgent):
             pos = pos_map.get(player.get('element_type', 0), '?')
             logger.info(
                 f"  {player.get('web_name', '?')} ({pos}): "
-                f"captain_score={score:.2f} (xP={player.get('xP', 0):.2f})"
+                f"xP={score:.2f}"
             )
 
         # Assign captain = highest captain score
