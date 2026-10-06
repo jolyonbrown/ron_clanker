@@ -65,7 +65,7 @@ WIPE_TABLES = [
     # Elo is team-id keyed; ids reshuffle with promotion — re-learns
     'elo_ratings', 'elo_match_results',
     # empty-by-audit tables, wiped for completeness
-    'chips_used', 'agent_performance', 'model_predictions',
+    'model_predictions',
     'model_performance', 'learned_thresholds', 'player_code_mapping',
 ]
 
