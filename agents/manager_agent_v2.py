@@ -1459,7 +1459,7 @@ Captain: {captain['web_name']}
                     elif chip_used == 'wildcard':
                         # Wildcard: Use selling prices + bank, multi-GW optimization
                         logger.info("Ron: Activating WILDCARD - rebuilding for multi-GW horizon")
-
+                        horizon = 8  # matches the transfer horizon (replay-tested together)
                         horizon = 6  # Extended planning horizon
 
                         # Bulk-load predictions across the WC horizon from DB
