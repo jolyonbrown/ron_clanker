@@ -25,7 +25,6 @@ sys.path.insert(0, str(project_root))
 
 from agents.manager_agent_v2 import RonManager
 from data.database import Database
-from infrastructure.event_bus import EventBus, get_event_bus
 from services.free_transfer_tracker import FreeTransferTracker
 from services.chip_availability import ChipAvailabilityService
 from rules.rules_engine import RulesEngine
@@ -97,11 +96,6 @@ async def main(args):
     print(f"Timestamp: {start_time.strftime('%Y-%m-%d %H:%M:%S %Z')}")
 
     db = Database()
-
-    # Initialize event bus for event-driven architecture
-    # Note: EventBus uses connect() not start() - but for simple runs, we don't need it
-    # event_bus = get_event_bus()
-    # await event_bus.connect()
 
     # Check deadline info
     deadline_info = get_next_deadline(db)
@@ -232,11 +226,10 @@ async def main(args):
 
     # Initialize manager (EVENT-DRIVEN)
     print("\n" + "-" * 80)
-    print("INITIALIZING RON CLANKER (Event-Driven Manager)")
+    print("INITIALIZING RON CLANKER")
     print("-" * 80)
 
     ron = RonManager(database=db)
-    await ron.start()  # Start BaseAgent event subscriptions
 
     # Make team selection
     print("\n" + "-" * 80)
@@ -385,12 +378,6 @@ async def main(args):
         except Exception as e:
             logger.warning(f"PreDeadline: Notification error: {e}")
             print(f"⚠️  Notification error: {e}")
-
-    # Cleanup event-driven components
-    try:
-        await ron.stop()
-    except Exception as e:
-        logger.warning(f"PreDeadline: Error during cleanup: {e}")
 
     duration = (datetime.now(timezone.utc) - start_time).total_seconds()
 

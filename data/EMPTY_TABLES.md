@@ -21,8 +21,6 @@ is a one-line change instead of a schema migration.
 
 | Table | Writer | Why empty |
 |---|---|---|
-| `chips_used` | `agents/learning_agent.py:254` | `LearningAgent` is never instantiated anywhere |
-| `agent_performance` | `agents/learning_agent.py:306` | Same — learning agent is dead code |
 | `model_predictions` | `ml/model_registry.py:393` `record_prediction()` | Method exists but no caller invokes it |
 | `model_performance` | `ml/model_registry.py` `update_actuals()` | Same |
 | `learned_thresholds` | (no writer found) | Read by `transfer_optimizer.py:88` with default fallback. Feature gate for learned per-position transfer thresholds. |
@@ -40,9 +38,11 @@ is a one-line change instead of a schema migration.
   gap guard against season-boundary phantom changes. schema.sql's
   price_changes definition was reconciled with the live (migration 003)
   shape and player_transfer_snapshots added to it.
-- **Learning agent tables** (`chips_used`, `agent_performance`): decide if
-  the post-GW learning loop is worth building. If not, delete
-  `learning_agent.py` and these two tables in a second migration.
+- **Learning agent tables** (`chips_used`, `agent_performance`): DROPPED
+  Oct 2026 (migration 0002, zdl-3) with `learning_agent.py`. Chips played
+  come from the FPL API; chip decisions live in `decisions`.
+- **Model registry tables**: superseded by `prediction_shadow` +
+  `model_scores` (scripts/score_prediction_models.py, Sep 2026).
 - **Model registry tables** (`model_predictions`, `model_performance`):
   hook `record_prediction()` into the synthesis pipeline so we can
   backtest model accuracy week over week.

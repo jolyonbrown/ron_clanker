@@ -120,14 +120,6 @@ CREATE TABLE IF NOT EXISTS my_team (
     FOREIGN KEY (gameweek) REFERENCES gameweeks(id)
 );
 
-CREATE TABLE IF NOT EXISTS chips_used (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    chip_name TEXT NOT NULL,  -- wildcard, bench_boost, triple_captain, free_hit
-    gameweek INTEGER NOT NULL,
-    chip_half INTEGER NOT NULL,  -- 1 or 2 (first/second half of season)
-    used_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (gameweek) REFERENCES gameweeks(id)
-);
 
 CREATE TABLE IF NOT EXISTS team_value (
     gameweek INTEGER PRIMARY KEY,
@@ -307,19 +299,6 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_date
 -- AGENT PERFORMANCE TRACKING
 -- ============================================================================
 
-CREATE TABLE IF NOT EXISTS agent_performance (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    agent_name TEXT NOT NULL,
-    gameweek INTEGER NOT NULL,
-    recommendation_type TEXT,
-    recommendation_data TEXT,  -- JSON
-    was_followed BOOLEAN,
-    expected_outcome REAL,
-    actual_outcome REAL,
-    accuracy_score REAL,
-    recorded_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (gameweek) REFERENCES gameweeks(id)
-);
 
 -- ============================================================================
 -- INDEXES FOR PERFORMANCE
@@ -339,8 +318,6 @@ CREATE INDEX IF NOT EXISTS idx_player_predictions_gameweek ON player_predictions
 CREATE INDEX IF NOT EXISTS idx_price_predictions_date ON price_predictions(prediction_for_date);
 CREATE INDEX IF NOT EXISTS idx_history_player_gameweek ON player_gameweek_history(player_id, gameweek);
 CREATE INDEX IF NOT EXISTS idx_price_changes_date ON price_changes(detected_at);
-CREATE INDEX IF NOT EXISTS idx_agent_performance_gameweek ON agent_performance(gameweek);
-CREATE INDEX IF NOT EXISTS idx_agent_performance_agent ON agent_performance(agent_name);
 
 -- ============================================================================
 -- FOLDED-IN MIGRATIONS (2026-06-10): fresh installs previously missed every

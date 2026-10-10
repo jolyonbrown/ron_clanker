@@ -1,227 +1,125 @@
-# Ron Clanker Architecture - Database Strategy
+# Ron Clanker — Architecture
 
-## 🗄️ Current Database Setup (What's Actually Being Used)
+How the system actually works, as of October 2026 (season 2026-27).
+Operational commands are in [OPERATIONS.md](OPERATIONS.md); superseded
+design documents are in `docs/archive/`.
 
-### 1. **SQLite** - Primary Database ✅ ACTIVELY USED
+## Shape
 
-**What it does:**
-- Stores ALL application data
-- Player statistics (743 players)
-- Gameweek information (38 gameweeks)
-- Ron's squad selections (GW8 team)
-- DC analysis results
-- Transfer decisions
-- Historical data
-
-**Why SQLite:**
-- ✅ Perfect for single-instance applications
-- ✅ No server overhead
-- ✅ File-based (easy backups)
-- ✅ Fast for our data size (~300KB)
-- ✅ Zero configuration
-- ✅ Bundled with Python
-
-**Location:** `data/ron_clanker.db`
-
-**Code:** `data/database.py` - Database class
-
-### 2. **Redis** - Event Bus & Cache ✅ ACTIVELY USED
-
-**What it does:**
-- **Event Bus**: Agents publish/subscribe to events (pub/sub)
-  - Scout publishes INJURY_INTELLIGENCE events
-  - Hugo subscribes to injury events
-  - All inter-agent communication goes through Redis
-- **Caching**: Maggie (data collector) caches FPL API responses
-  - Reduces API calls
-  - Faster repeated queries
-  - Respects rate limits
-
-**Why Redis:**
-- ✅ Purpose-built for pub/sub messaging
-- ✅ Extremely fast (in-memory)
-- ✅ Perfect for event-driven architecture
-- ✅ Built-in pub/sub primitives
-- ✅ Lightweight
-
-**Container:** `ron_redis` (Docker)
-
-**Code:** `infrastructure/event_bus.py` - EventBus class
-
-### 3. **Postgres** - NOT CURRENTLY USED ❌
-
-**Status:** Running but not used
-
-**Why it exists:**
-- Originally planned for production scalability
-- Set up "just in case" we need it
-- Left in docker-compose.yml for future
-
-**Should we keep it?**
-- ❌ Not needed for current functionality
-- ❌ Uses resources unnecessarily
-- ✅ Can be removed without breaking anything
-- ✅ Can add back later if needed
-
----
-
-## 🎯 Recommended Action: Remove Postgres
-
-**Test Results:**
-```bash
-# Stopped Postgres container
-$ docker stop ron_postgres
-
-# Tested full system
-✓ Database works: 743 players
-✓ Scout works
-✓ Hugo works
-✓ Redis works
-✅ Everything works WITHOUT Postgres!
-```
-
-**What to do:**
-1. Stop and remove Postgres container
-2. Update docker-compose.yml to comment out Postgres
-3. Save ~128MB RAM
-4. Keep it documented for Phase 3 if needed
-
----
-
-## 📊 Database Strategy by Phase
-
-### Phase 1-2 (CURRENT): SQLite + Redis ✅
+Ron is a set of **scheduled Python scripts** over one **SQLite database**
+(`data/ron_clanker.db`, WAL mode). Components call each other directly;
+there is no message bus (the Redis event bus was removed in October 2026
+— nothing ever consumed its events). Scheduling is **systemd user
+timers**; the network dependencies are the public FPL API, the FPL login
+(headless Chromium), and the optional plbet export file.
 
 ```
-┌─────────────────────────────────────┐
-│         Ron Clanker System          │
-├─────────────────────────────────────┤
-│                                     │
-│  Agents (Python scripts)            │
-│  ├─ Scout                           │
-│  ├─ Hugo                            │
-│  ├─ Maggie                          │
-│  └─ All Analysts                    │
-│       │                             │
-│       ├─► SQLite (data storage)    │
-│       │   • Players, gameweeks      │
-│       │   • Decisions, transfers    │
-│       │   • File: ron_clanker.db    │
-│       │                             │
-│       └─► Redis (event bus + cache)│
-│           • Pub/sub messaging       │
-│           • FPL API cache           │
-│           • Container: ron_redis    │
-│                                     │
-└─────────────────────────────────────┘
+systemd timers ──► scripts/*.py ──► agents/ + services/ + ml/ ──► SQLite
+                                         │
+                       FPL API (data) ◄──┤──► FPL API (submission, OIDC login)
+                plbet export (market λ) ─┘
 ```
 
-**Characteristics:**
-- Simple
-- Fast
-- Low resource usage
-- Perfect for development
-- Perfect for single RPi deployment
-- Zero overhead
+## The weekly decision (pre-deadline)
 
-### Phase 3 (FUTURE): Consider Postgres
+`ron-deadline-check` (every 2h) runs `schedule_next_deadline.py`, which
+creates a transient timer 6h before the next deadline. That fires
+`autonomous_gameweek.py`:
 
-**When you MIGHT want Postgres:**
+1. **Collect** — `collect_fpl_data.py` syncs players, fixtures, prices,
+   availability from the FPL API.
+2. **Select** — `pre_deadline_selection.py` → `RonManager.make_weekly_decision`
+   (`agents/manager_agent_v2.py`):
+   - predictions for the 8-GW horizon (below);
+   - transfers: `agents/transfer_optimizer.py` — per-position options
+     scored over 8 GWs; make a single free transfer only if it gains
+     ≥ 2.0 pts/GW (≥ 1.5 with several FTs banked); forced sales only for
+     players gone or out ≥ 3 of the next 4 GWs;
+   - chips: `services/chip_strategy.py` — plan every available chip over
+     its window; play only if EV clears an absolute floor AND beats the
+     best visible future by a premium; at window end, team chips (BB/TC)
+     are forced, transfer chips (FH/WC) lapse unless above their floor;
+   - XI and bench: `services/squad_optimizer.py` (MILP, starter- and
+     captain-weighted); wildcard/free-hit rebuilds use the same MILP;
+   - captain = highest-xP starter, vice = second;
+   - writes `draft_team`, `decisions` (with reasoning), `transfers`.
+3. **Submit** — `services/fpl_submission.py`: Playwright login
+   (PingOne OIDC at account.premierleague.com), transfers POST, then
+   picks/captain/chip POST (separate calls — one can succeed while the
+   other fails).
+4. **Verify** — reads `/my-team/` back and compares with the draft.
+5. **Announce** — `send_team_announcement.py` (Slack; currently muted).
+6. On success writes `data/.pipeline_complete_gw{N}.json`; without it
+   the 2-hourly check re-runs the pipeline until the deadline.
 
-1. **Multiple FPL Teams**
-   - Managing 10+ teams
-   - Need concurrent access
-   - SQLite locks on writes
+## Predictions
 
-2. **Advanced Analytics**
-   - Complex queries across millions of rows
-   - Time-series analysis
-   - ML feature extraction
+`agents/synthesis/engine.py` (`DecisionSynthesisEngine.run_ml_predictions`)
+blends two members and stores GW-total xP in `player_predictions`
+(each pass replaces the GW's snapshot):
 
-3. **Multi-Server Deployment**
-   - Deploying to multiple machines
-   - Need centralized database
-   - Docker Swarm/Kubernetes
+- **Component prior** (`ml/prediction/component_prior.py`) — per-category
+  Poisson expected points (appearance, goals, assists, clean sheet,
+  2+ conceded, defensive contribution with opponent factors, saves,
+  bonus, cards). Player rates: last season's archive blended with this
+  season's by exposure. Start probability: recency-weighted real lineup
+  starts over a prior of 1.1 × last season's start share. Team strength:
+  archive/config priors blended with this season's results and, where
+  available, plbet's market-implied expected goals (60/40 toward the
+  market). Interpretable, works from GW1.
+- **ML ensemble** (`ml/prediction/model.py`) — position-specific stacked
+  models on engineered features, adjusted for availability and P(plays).
+  Its features read live season aggregates, so it cannot be honestly
+  back-tested on past GWs of the current season; it runs in **shadow**.
+- **Blend** — ML weight = inverse-MSE over the last 3 scored GWs where
+  both members were scored, 0 until 2 exist, capped at 0.8.
 
-4. **Team Collaboration**
-   - Multiple developers
-   - Shared database access
-   - Need ACID guarantees
+Availability for every member and the transfer optimizer is one rule
+(`ml/prediction/availability.py`): FPL's chance of playing applies to the
+next GW only; later GWs use the return date in the news ("Expected back
+17 Oct", "Suspended until 17 Oct").
 
-**When you DON'T need Postgres (now):**
-- ✅ Single FPL team (Ron's team)
-- ✅ Single server (RPi)
-- ✅ Data size < 1GB (currently 300KB!)
-- ✅ Simple queries (they're instant)
-- ✅ One user (you!)
+## Learning loops (post-gameweek)
 
----
+`ron-post-gameweek` (08:00 and 20:00 daily; acts once a GW is finished)
+runs `post_gameweek_workflow.py`: collect results (`player_gameweek_history`,
+incl. real starts), league standings and rivals, Ron's team sync,
+performance review, and:
 
-## 🔧 Migration Path (If Needed Later)
+- `component_calibration.py` — per-category predicted vs actual
+  (`component_breakdown` → `component_calibration`); correction factors
+  live in `DEFAULT_CORRECTIONS` / `config/component_corrections.json` and
+  are derived **per start**, never from population ratios;
+- `score_prediction_models.py` — scores each ensemble member
+  (`prediction_shadow` → `model_scores`); these rows set the ML weight.
 
-If you ever need to migrate from SQLite to Postgres:
+## Evaluation tooling
 
-1. **Export data:**
-   ```bash
-   sqlite3 data/ron_clanker.db .dump > backup.sql
-   ```
+- **Backtest harness** (`backtest/`) replays a finished season through the
+  live optimizer and chip code (`data/backtest/` DB, rebuilt by
+  `scripts/build_backtest_db.sh` after each rollover). Use it to A/B any
+  decision-rule change in points.
+- **Walk-forward** (`scripts/component_walkforward.py`) replays the
+  component prior on last season.
+- **Rehearsal test** (`RON_REHEARSAL=1 pytest tests/test_pipeline_rehearsal.py`)
+  runs the full weekly decision offline on a DB copy and checks FPL's
+  submission invariants. Run it before merging decision-path changes.
 
-2. **Convert schema:**
-   - Update `data/schema.sql` for Postgres syntax
-   - Minor changes (AUTOINCREMENT → SERIAL, etc.)
+## Data and seasons
 
-3. **Update Database class:**
-   - Change connection from `sqlite3` to `psycopg2`
-   - Rest of code stays the same (uses same SQL)
+- FPL API is the source of truth for players, teams, prices, chips.
+- Entry ids AND league ids are reissued every season:
+  `scripts/season_rollover.py` archives the closing season
+  (`data/archives/`), migrates history by stable player code, wipes
+  id-keyed tables; the new entry is created via `/api/entry-create/`.
+- `data/schema.sql` must match the live DB; new tables go in both, with
+  a migration in `data/migrations/`.
 
-4. **Import data:**
-   ```bash
-   psql ron_clanker < backup.sql
-   ```
+## External interfaces
 
-**Effort:** 1-2 hours (straightforward)
-
----
-
-## 💡 Simplified Docker Compose (Recommended)
-
-Current setup:
-```yaml
-services:
-  redis:     ✅ KEEP (event bus + cache)
-  postgres:  ❌ REMOVE (not used)
-  # Celery, agents: Not needed yet (agents run as scripts)
-```
-
-Recommended minimal setup:
-```yaml
-services:
-  redis:
-    image: redis:7-alpine
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    mem_limit: 128m
-```
-
-**Benefits:**
-- Cleaner architecture
-- Less confusion
-- Saves 128MB RAM
-- Faster startup
-- Easier to understand
-
----
-
-## ✅ Summary: What Each Database Does
-
-| Database | Used? | Purpose | Size | Location |
-|----------|-------|---------|------|----------|
-| **SQLite** | ✅ YES | All data storage | 300KB | `data/ron_clanker.db` |
-| **Redis** | ✅ YES | Event bus + cache | ~10MB | Container: `ron_redis` |
-| **Postgres** | ❌ NO | Nothing (future?) | 0 | Container: `ron_postgres` (can remove) |
-
-**Recommendation**: Remove Postgres, keep SQLite + Redis. Add Postgres back in Phase 3 if truly needed (unlikely).
-
-**Ron's take**: "Keep it simple. SQLite and Redis do the job perfectly. Why complicate things?" 🎯
+- **plbet** (`docs/INTERFACE_PLBET.md`) — reads its fixture export
+  (market-implied goals/clean sheets); plbet reads our availability
+  tables read-only.
+- **Slack** (`notifications/slack.py`) — Ron's voice to the league
+  channel, ops alerts to a private channel; both muted via
+  `RON_CHANNEL_MUTED`.

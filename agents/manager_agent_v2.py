@@ -1,5 +1,5 @@
 """
-Manager Agent V2 - Ron Clanker (Event-Driven)
+Manager Agent V2 - Ron Clanker
 
 The Gaffer. Makes final team selection decisions by synthesizing
 recommendations from all specialist analysts via event-driven architecture.
@@ -21,7 +21,6 @@ from agents.data_collector import DataCollector
 from rules.rules_engine import RulesEngine
 from ron_clanker.llm_banter import generate_team_announcement
 from data.database import Database
-from infrastructure.events import Event, EventType, EventPriority
 
 # ML/Intelligence imports for decision making
 from agents.synthesis.engine import DecisionSynthesisEngine
@@ -38,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 class RonManager(BaseAgent):
     """
-    Ron Clanker - The Gaffer (Event-Driven)
+    Ron Clanker - The Gaffer
 
     The boss. Makes final autonomous decisions on:
     - Team selection (15 players)
@@ -148,7 +147,6 @@ class RonManager(BaseAgent):
             self.transfer_sequencer = None
 
         # Cache latest analyses
-        self._value_rankings: Optional[Dict] = None
         self._current_team: Optional[List[Dict]] = None
         self._current_gameweek: Optional[int] = None
 
@@ -173,7 +171,7 @@ class RonManager(BaseAgent):
             4: 260   # £26.0m for 3 FWDs
         }
 
-        logger.info("Ron Clanker (Event-Driven Manager) initialized")
+        logger.info("Ron Clanker initialized")
 
     def _load_config(self) -> Dict:
         """Load configuration from .env and ron_config.json."""
@@ -184,259 +182,6 @@ class RonManager(BaseAgent):
             logger.warning("Ron: No team_id configured - chip analysis will be disabled")
 
         return config
-
-    async def setup_subscriptions(self) -> None:
-        """Subscribe to specialist analyses."""
-        await self.subscribe_to(EventType.VALUE_RANKINGS_COMPLETED)
-        await self.subscribe_to(EventType.TEAM_SELECTION_REQUESTED)
-
-    async def handle_event(self, event: Event) -> None:
-        """
-        Handle incoming events.
-
-        Args:
-            event: The event to process
-        """
-        if event.event_type == EventType.VALUE_RANKINGS_COMPLETED:
-            await self._handle_value_rankings(event)
-        elif event.event_type == EventType.TEAM_SELECTION_REQUESTED:
-            await self._handle_team_selection_request(event)
-
-    async def _handle_value_rankings(self, event: Event) -> None:
-        """
-        Handle VALUE_RANKINGS_COMPLETED from Jimmy.
-
-        Args:
-            event: Value rankings event
-        """
-        logger.info("Ron: Value rankings received from Jimmy. Analyzing...")
-
-        # Cache rankings
-        self._value_rankings = event.payload
-        self._current_gameweek = event.payload.get('gameweek')
-
-        logger.info(
-            f"Ron: Rankings cached for GW{self._current_gameweek}. "
-            f"{event.payload['total_players_ranked']} players analyzed."
-        )
-
-    async def _handle_team_selection_request(self, event: Event) -> None:
-        """
-        Handle explicit team selection request.
-
-        Args:
-            event: Team selection request
-        """
-        gameweek = event.payload.get('gameweek')
-        logger.info(f"Ron: Team selection requested for GW{gameweek}")
-
-        # Make sure we have value rankings
-        if not self._value_rankings:
-            logger.warning("Ron: No value rankings available yet. Waiting...")
-            return
-
-        # Select team
-        await self.select_team(gameweek)
-
-    async def select_team(
-        self,
-        gameweek: int,
-        budget: int = 1000
-    ) -> Dict[str, Any]:
-        """
-        Autonomously select a team for the given gameweek.
-
-        Args:
-            gameweek: Gameweek number
-            budget: Available budget (default £100m)
-
-        Returns:
-            Dict with team and announcement
-        """
-        logger.info(f"Ron: Selecting team for GW{gameweek}...")
-
-        if not self._value_rankings:
-            raise ValueError("No value rankings available. Run analysts first.")
-
-        # Get player data
-        data = await self.data_collector.update_all_data()
-        players = data['players']
-
-        # Build player lookup
-        player_lookup = {p['id']: p for p in players}
-
-        # Build squad from value rankings
-        squad = self._build_squad_from_rankings(
-            self._value_rankings,
-            player_lookup,
-            budget
-        )
-
-        # Assign positions (starting XI + bench with optimized bench order)
-        squad = self._assign_squad_positions(squad, gameweek=gameweek)
-
-        # Select captain (must happen before validation)
-        squad = self._select_captain(squad, gameweek=gameweek)
-
-        # Validate squad (must happen AFTER position and captain assignment)
-        is_valid, message = self.rules_engine.validate_team(squad)
-        if not is_valid:
-            logger.error(f"Ron: Team validation failed: {message}")
-            raise ValueError(f"Invalid team: {message}")
-
-        # Save to database
-        self.db.set_team(gameweek, squad)
-        self._current_team = squad
-
-        # Generate announcement
-        announcement = self._generate_team_announcement(squad, gameweek)
-
-        # Publish event
-        await self.publish_event(
-            EventType.TEAM_SELECTED,
-            {
-                'gameweek': gameweek,
-                'squad': [{'id': p['id'], 'name': p['web_name']} for p in squad],
-                'total_cost': sum(p['now_cost'] for p in squad) / 10,
-                'announcement': announcement
-            },
-            priority=EventPriority.HIGH
-        )
-
-        logger.info(f"Ron: Team selected for GW{gameweek}. Total cost: £{sum(p['now_cost'] for p in squad)/10:.1f}m")
-
-        return {
-            'squad': squad,
-            'announcement': announcement
-        }
-
-    def _build_squad_from_rankings(
-        self,
-        value_rankings: Dict,
-        player_lookup: Dict[int, Dict],
-        budget: int
-    ) -> List[Dict]:
-        """
-        Build 15-player squad from Jimmy's value rankings.
-
-        Ron's approach:
-        - Use value rankings as primary guide
-        - Apply position budgets flexibly
-        - Prioritize high DC players for defensive positions
-        - Mix of value picks and premium attackers
-
-        Args:
-            value_rankings: Jimmy's rankings
-            player_lookup: Player data by ID
-            budget: Available budget
-
-        Returns:
-            List of 15 players
-        """
-        squad = []
-        spent = 0
-
-        rankings_by_pos = value_rankings['rankings_by_position']
-
-        # Squad composition: 2 GKP, 5 DEF, 5 MID, 3 FWD
-        position_targets = {
-            'GKP': 2,
-            'DEF': 5,
-            'MID': 5,
-            'FWD': 3
-        }
-
-        # More flexible budget allocation
-        remaining_budget = budget
-
-        # Select by position using value rankings
-        for position, target_count in position_targets.items():
-            pos_rankings = rankings_by_pos.get(position, [])
-
-            if not pos_rankings:
-                logger.warning(f"Ron: No rankings available for {position}!")
-                continue
-
-            selected_count = 0
-            pos_spent = 0
-
-            # Try to select target number of players
-            attempts = 0
-            max_attempts = min(len(pos_rankings), 100)  # Don't loop forever
-
-            for ranked_player in pos_rankings:
-                if selected_count >= target_count:
-                    break
-
-                attempts += 1
-                if attempts > max_attempts:
-                    break
-
-                player_id = ranked_player['id']
-                player = player_lookup.get(player_id)
-
-                if not player:
-                    logger.debug(f"  Player {player_id} not found in lookup")
-                    continue
-
-                # Only check if player is available
-                if player.get('status') != 'a':
-                    logger.debug(f"  {player.get('web_name', 'Unknown')} not available (status: {player.get('status')})")
-                    continue
-
-                # Check budget (more flexible now)
-                player_cost = player['now_cost']
-                if spent + player_cost > budget:
-                    logger.debug(f"  {player['web_name']} too expensive (£{player_cost/10:.1f}m, would exceed budget)")
-                    continue
-
-                # Check team constraint (max 3 from same team)
-                team_count = sum(1 for p in squad if p.get('team') == player.get('team'))
-                if team_count >= 3:
-                    logger.debug(f"  {player['web_name']} blocked by team constraint (already have {team_count} from team {player.get('team')})")
-                    continue
-
-                # Add player
-                player_copy = player.copy()
-                player_copy['purchase_price'] = player_cost
-                player_copy['selling_price'] = player_cost
-                player_copy['value_score'] = ranked_player['value_score']
-
-                squad.append(player_copy)
-                pos_spent += player_cost
-                spent += player_cost
-                selected_count += 1
-                logger.debug(f"  ✅ Selected {player['web_name']} £{player_cost/10:.1f}m")
-
-            logger.debug(
-                f"Ron: Selected {selected_count}/{target_count} {position}s, "
-                f"spent £{pos_spent/10:.1f}m (target: {target_count})"
-            )
-
-            # Warning if we couldn't fill the position
-            if selected_count < target_count:
-                logger.warning(
-                    f"Ron: Only selected {selected_count}/{target_count} {position}s! "
-                    f"May need to adjust strategy."
-                )
-
-        logger.info(f"Ron: Squad built. {len(squad)} players, £{spent/10:.1f}m spent")
-
-        # If we don't have 15 players, we have a problem
-        if len(squad) != 15:
-            logger.error(f"Ron: Squad incomplete! Only {len(squad)}/15 players selected")
-            # Log what we're missing
-            actual_counts = {}
-            for player in squad:
-                pos = ['GKP', 'DEF', 'MID', 'FWD'][player['element_type'] - 1]
-                actual_counts[pos] = actual_counts.get(pos, 0) + 1
-
-            for pos, target in position_targets.items():
-                actual = actual_counts.get(pos, 0)
-                if actual < target:
-                    logger.error(f"  Missing {target - actual} {pos}s")
-
-        return squad
 
     def _get_scout_intelligence(self, player_names: List[str], hours: int = 72) -> Dict[str, Dict]:
         """
@@ -1567,19 +1312,6 @@ Captain: {captain['web_name']}
             bank=bank
         )
 
-        # 10. Publish TEAM_SELECTED event
-        await self.publish_event(
-            EventType.TEAM_SELECTED,
-            {
-                'gameweek': gameweek,
-                'squad': new_team,
-                'transfers': transfers,
-                'chip_used': chip_used,
-                'announcement': announcement
-            },
-            priority=EventPriority.HIGH
-        )
-
         logger.info(f"Ron: GW{gameweek} planning complete!")
 
         return {
@@ -1670,18 +1402,6 @@ Captain: {captain['web_name']}
             chip_used=None,
             free_transfers=0,
             bank=0.0
-        )
-
-        await self.publish_event(
-            EventType.TEAM_SELECTED,
-            {
-                'gameweek': gameweek,
-                'squad': new_team,
-                'transfers': [],
-                'chip_used': None,
-                'announcement': announcement
-            },
-            priority=EventPriority.HIGH
         )
 
         logger.info(f"Ron: GW{gameweek} initial squad planning complete!")
@@ -2082,7 +1802,3 @@ Captain: {captain['web_name']}
     def get_current_team(self) -> Optional[List[Dict]]:
         """Get the current team."""
         return self._current_team
-
-    def get_value_rankings(self) -> Optional[Dict]:
-        """Get cached value rankings."""
-        return self._value_rankings
