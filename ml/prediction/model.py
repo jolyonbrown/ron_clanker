@@ -58,7 +58,8 @@ class PlayerPerformancePredictor:
     - Captures different aspects of player performance
     """
 
-    def __init__(self, model_dir: Path = None, use_neural: bool = True, neural_version: str = None):
+    def __init__(self, model_dir: Path = None, use_neural: bool = False, neural_version: str = None,
+                 use_transformer: bool = False):
         """
         Initialize stacked ensemble predictor.
 
@@ -66,6 +67,12 @@ class PlayerPerformancePredictor:
             model_dir: Directory to save/load trained models
             use_neural: Whether to include neural models (MLP/LSTM) in ensemble
             neural_version: Version tag for neural models (e.g., 'gpu_20251209_1741')
+            use_transformer: Whether to blend in the transformer model
+
+        The PyTorch members (neural, transformer) are OFF by default: the
+        stored models predate the 2026-27 feature set and have never been
+        scored live. Enabling them changes the 'ml' shadow member, so do
+        it only via a separately scored member (see beads).
         """
         self.model_dir = model_dir or Path('models/prediction')
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -91,7 +98,7 @@ class PlayerPerformancePredictor:
             self._load_neural_models()
 
         # Transformer model (optional - learned player embeddings)
-        self.use_transformer = TRANSFORMER_AVAILABLE
+        self.use_transformer = use_transformer and TRANSFORMER_AVAILABLE
         self.transformer_predictor = None
 
         if self.use_transformer:
