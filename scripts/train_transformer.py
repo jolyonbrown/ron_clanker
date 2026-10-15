@@ -75,8 +75,8 @@ def main():
     print(f"   Player embeddings: {embeddings.shape[0]} players × {embeddings.shape[1]} dimensions")
     print(f"   Model saved to: models/transformer/")
 
-    print(f"\n🎯 Transformer is now integrated into the prediction ensemble.")
-    print(f"   It will be used automatically in pre_deadline_selection.py")
+    print(f"\n🎯 Transformer saved. It is NOT in live predictions: PlayerPerformancePredictor")
+    print(f"   keeps it off (use_transformer=False) until it is scored as its own shadow member.")
 
 
 if __name__ == '__main__':
