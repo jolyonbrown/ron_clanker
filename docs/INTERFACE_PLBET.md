@@ -39,7 +39,8 @@ JSON shape (schema_version 2, since 2026-08-21 — plbet commit 3ba6502):
                 mkt_eg_home, mkt_eg_away,       # market-implied Poisson (λh, λa):
                 mkt_cs_home, mkt_cs_away,       # de-vigged 1X2 (+ O2.5 where
                 mkt_method } ] }                # available) inverted; mkt_method
-                                                # '1x2+ou25' | '1x2' | null
+                                                # Matchbook '1x2+ou25' | '1x2';
+                                                # Pinnacle 'pinnacle:1x2+ou25' | 'pinnacle:1x2'; null
 ```
 Club names are plbet canonical (football-data spellings: 'Man City',
 "Nott'm Forest", 'Tottenham'...). Horizon ~45 days: Matchbook-listed
@@ -48,6 +49,19 @@ matchweeks are market-backed; beyond them plbet runs Ron's fixtures table
 (event_id='ron:<fixture id>'). Dedupe on (date, pairing), Matchbook wins.
 Cup fixtures appear with comp != 'premier-league' once cup capture is
 enabled.
+
+Pinnacle fallback (plbet 95f6a54, 19 Oct 2026, at Ron's request). plbet
+snapshots Matchbook only in the 6 h before kick-off, and Ron's pipeline runs
+earlier than that, so it used to see model-only rows. Where a row has no
+Matchbook back book, every mkt_* field now comes from Pinnacle instead, on
+'matchbook' and 'ron-schedule' rows alike:
+- the source is plbet's daily odds feed;
+- it uses the latest complete 1X2 snapshot, at most 48 h old, with O/U 2.5
+  only when both sides were quoted at that same time;
+- it is Shin de-vigged and inverted the same way;
+- mkt_method says which source was used.
+Ron's code treats any non-null mkt_method with mkt_eg_* present as the
+market, so Pinnacle rows get the 60/40 market blend.
 
 Ron's blend policy (for the record): where mkt_* present, weight 60/40
 toward market-implied and do NOT apply Ron's team-news concede bump to the
@@ -114,7 +128,7 @@ Semantics:
   - p_score counts start appearances only.
   - To rescale with your own team λ: xg_if_start = λ × goal_share_if_start.
 - **λ** is the team's expected goals. The first available source wins:
-  1. Matchbook's market-implied value (mkt_eg_* in the same run's fpl_predictions.json). plbet snapshots Matchbook only in the 6 hours before kick-off, so this is mostly absent days ahead.
+  1. Matchbook's market-implied value: the same run's fpl_predictions.json mkt_eg_*, on rows whose mkt_method is a Matchbook one (unprefixed). plbet snapshots Matchbook only in the 6 hours before kick-off, so this is mostly absent days ahead.
   2. Pinnacle 1X2 (+ O/U 2.5 when present), de-vigged and inverted the same way. It comes from plbet's daily odds feed, and is skipped when older than 48 h.
   3. The model's eg_*.
 - **Extras** (ron-extras-v1, fitted on 2021/22–2025/26; see plbet `analysis/ron_dev/REPORT.md`):
