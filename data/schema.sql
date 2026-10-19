@@ -64,6 +64,9 @@ CREATE TABLE IF NOT EXISTS teams (
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
 );
 
+-- plbet reads players, teams and fixtures (read-only; contract v3 in
+-- docs/INTERFACE_PLBET.md). Keep these three free of anything derived from
+-- plbet's per-player feed — no per-member predictions or scores here.
 CREATE TABLE IF NOT EXISTS fixtures (
     id INTEGER PRIMARY KEY,
     code INTEGER UNIQUE,
