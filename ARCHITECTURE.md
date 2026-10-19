@@ -55,7 +55,7 @@ creates a transient timer 6h before the next deadline. That fires
 ## Predictions
 
 `agents/synthesis/engine.py` (`DecisionSynthesisEngine.run_ml_predictions`)
-blends two members and stores GW-total xP in `player_predictions`
+blends up to three members and stores GW-total xP in `player_predictions`
 (each pass replaces the GW's snapshot):
 
 - **Component prior** (`ml/prediction/component_prior.py`) — per-category
@@ -71,8 +71,17 @@ blends two members and stores GW-total xP in `player_predictions`
   models on engineered features, adjusted for availability and P(plays).
   Its features read live season aggregates, so it cannot be honestly
   back-tested on past GWs of the current season; it runs in **shadow**.
-- **Blend** — ML weight = inverse-MSE over the last 3 scored GWs where
-  both members were scored, 0 until 2 exist, capped at 0.8.
+- **plbet member** — the component prior with plbet's per-player inputs
+  (start probability, P(60+ | start), sub appearance, xG and xA per start)
+  substituted, from `fpl_player_predictions.json` (contract v3,
+  `ml/prediction/player_feed.py`). It covers each team's next fixture
+  only, and fails open to the component.
+- **Blend** — each challenger (ML, plbet) is weighted by inverse-MSE
+  against the component over the last 3 GWs where both were scored. It
+  gets 0 until 2 such GWs exist, and the challengers together are capped
+  at 0.8. Every member's predictions and scores stay internal
+  (`prediction_shadow`, `model_scores`). Under the plbet FIREWALL, they
+  are never shared with plbet before 2027-06-01.
 
 Availability for every member and the transfer optimizer is one rule
 (`ml/prediction/availability.py`): FPL's chance of playing applies to the
@@ -117,9 +126,9 @@ performance review, and:
 
 ## External interfaces
 
-- **plbet** (`docs/INTERFACE_PLBET.md`) — reads its fixture export
-  (market-implied goals/clean sheets); plbet reads our availability
-  tables read-only.
+- **plbet** (`docs/INTERFACE_PLBET.md`, contract v3) — reads its fixture
+  export (market-implied goals/clean sheets) and per-player outlook feed;
+  plbet reads only our `players`, `teams` and `fixtures` tables.
 - **Slack** (`notifications/slack.py`) — Ron's voice to the league
   channel, ops alerts to a private channel; both muted via
   `RON_CHANNEL_MUTED`.

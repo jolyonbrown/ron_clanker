@@ -1,0 +1,300 @@
+"""plbet per-player feed (contract v3) as an ensemble member: the loader
+fails open, the component prior substitutes exactly the fed inputs, and
+the blend gives a third member weight only through scored GWs.
+"""
+
+import json
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from agents.synthesis.engine import DecisionSynthesisEngine
+from data.database import Database
+from ml.prediction.component_prior import ComponentColdStart, ASSIST_CORRECTION
+from ml.prediction.player_feed import load_player_feed
+
+NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
+
+
+def _player(el, **kw):
+    rec = {'fpl_element': el, 'opta_code': f'p{el}', 'p_start': 0.9,
+           'p60_if_start': 0.95, 'p_sub_appearance': 0.05,
+           'xg_if_start': 0.4, 'xa_if_start': 0.2}
+    rec.update(kw)
+    return rec
+
+
+def _feed(tmp_path, fixtures, generated=NOW, version=1):
+    path = tmp_path / 'feed.json'
+    path.write_text(json.dumps({
+        'schema_version': version,
+        'generated_at': generated.isoformat(),
+        'fixtures': fixtures}))
+    return path
+
+
+def _fixture(gw, home_players, away_players, home_status='ok', away_status='ok'):
+    return {'gameweek': gw, 'sides': {
+        'home': {'status': home_status, 'players': home_players},
+        'away': {'status': away_status, 'players': away_players}}}
+
+
+class TestLoader:
+    def test_reads_ok_sides_for_the_gameweek(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1)], [_player(2)])])
+        feed = load_player_feed(8, path, now=NOW)
+        assert set(feed) == {1, 2}
+        assert feed[1]['xg_if_start'] == pytest.approx(0.4)
+
+    def test_other_gameweek_is_ignored(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1)], [_player(2)])])
+        assert load_player_feed(9, path, now=NOW) == {}
+
+    def test_refused_side_fails_open(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1)], [],
+                                         away_status='refused')])
+        assert set(load_player_feed(8, path, now=NOW)) == {1}
+
+    def test_unlinked_and_incomplete_players_skipped(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(
+            8, [_player(None), _player(3, p60_if_start=None)], [_player(4)])])
+        assert set(load_player_feed(8, path, now=NOW)) == {4}
+
+    def test_stale_file_ignored(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1)], [])],
+                     generated=NOW - timedelta(hours=30))
+        assert load_player_feed(8, path, now=NOW) == {}
+
+    def test_unknown_schema_ignored(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1)], [])], version=2)
+        assert load_player_feed(8, path, now=NOW) == {}
+
+    def test_missing_or_garbage_file_ignored(self, tmp_path):
+        assert load_player_feed(8, tmp_path / 'nope.json', now=NOW) == {}
+        bad = tmp_path / 'bad.json'
+        bad.write_text('{not json')
+        assert load_player_feed(8, bad, now=NOW) == {}
+
+
+@pytest.fixture(scope='module')
+def model():
+    return ComponentColdStart(Database())
+
+
+def _setup(model):
+    p = {'id': 999911, 'code': 999911, 'web_name': 'Feedman',
+         'element_type': 3, 'team_id': 1, 'now_cost': 80, 'status': 'a',
+         'chance_of_playing_next_round': None, 'penalties_order': None,
+         'corners_and_indirect_freekicks_order': None,
+         'direct_freekicks_order': None}
+    model.hist[p['code']] = {
+        'code': p['code'], 'minutes': 3000, 'starts': 34,
+        'expected_goals': '5.0', 'expected_goals_per_90': '0.30',
+        'expected_assists_per_90': '0.20',
+        'defensive_contribution_per_90': '8.0', 'saves_per_90': '0',
+        'bonus': 17, 'yellow_cards': 5, 'penalties_order': None,
+        'corners_and_indirect_freekicks_order': None,
+        'direct_freekicks_order': None}
+    eff = model._effective_history(p, None, ())
+    fc = {'opp': 2, 'home': True, 'att_scale': 1.0, 'lam': 1.2,
+          'def_scale': 1.0, 'venue': 1.0}
+    return p, eff, fc
+
+
+class TestSubstitution:
+    def test_fed_inputs_replace_ours(self, model):
+        p, eff, fc = _setup(model)
+        fed = {'p_start': 0.5, 'p60_if_start': 0.8, 'p_sub_appearance': 0.3,
+               'xg_if_start': 0.6, 'xa_if_start': 0.1}
+        model._feed = {p['id']: fed}
+        try:
+            bd = {}
+            model._component_xp(p, eff, fc, breakdown=bd)
+        finally:
+            model._feed = {}
+        assert bd['p_start'] == pytest.approx(0.5)
+        assert bd['p60'] == pytest.approx(0.8)
+        assert bd['e_goals'] == pytest.approx(
+            0.6 * model.corrections['goals'] * 0.5, abs=1e-4)
+        assert bd['e_assists'] == pytest.approx(
+            0.1 * ASSIST_CORRECTION * model.corrections['assists'] * 0.5,
+            abs=1e-4)
+
+    def test_unfed_player_unchanged(self, model):
+        p, eff, fc = _setup(model)
+        base = model._component_xp(p, eff, fc)
+        model._feed = {123456: {'p_start': 0.1, 'p60_if_start': 0.1,
+                                'p_sub_appearance': 0.0,
+                                'xg_if_start': 0.0, 'xa_if_start': 0.0}}
+        try:
+            assert model._component_xp(p, eff, fc) == pytest.approx(base)
+        finally:
+            model._feed = {}
+
+    def test_more_goals_more_points(self, model):
+        p, eff, fc = _setup(model)
+        fed = {'p_start': 0.9, 'p60_if_start': 0.95, 'p_sub_appearance': 0.05,
+               'xg_if_start': 0.2, 'xa_if_start': 0.1}
+        model._feed = {p['id']: fed}
+        try:
+            low = model._component_xp(p, eff, fc)
+            model._feed = {p['id']: dict(fed, xg_if_start=0.6)}
+            high = model._component_xp(p, eff, fc)
+        finally:
+            model._feed = {}
+        assert high - low == pytest.approx(0.4 * 5 * 0.9, rel=1e-6)  # MID goal = 5
+
+
+class _FakeDB:
+    def __init__(self, scores):
+        self.scores = scores
+
+    def execute_query(self, query, params=()):
+        return [{'gameweek': g, 'model': m, 'mse': mse}
+                for g, m, mse in sorted(self.scores, reverse=True)]
+
+
+def _weights(scores, challengers=('ml', 'plbet')):
+    eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+    eng.db = _FakeDB(scores)
+    return eng._blend_weights(list(challengers))
+
+
+class TestThreeWayBlend:
+    def test_unscored_challenger_gets_nothing(self):
+        scores = [(g, m, 8.0) for g in (6, 7) for m in ('component', 'ml')]
+        w = _weights(scores)
+        assert w == {'component': 0.5, 'ml': 0.5}
+
+    def test_equal_members_split_three_ways(self):
+        scores = [(g, m, 8.0) for g in (8, 9)
+                  for m in ('component', 'ml', 'plbet')]
+        w = _weights(scores)
+        assert w['plbet'] == pytest.approx(1 / 3, abs=1e-3)
+        assert sum(w.values()) == pytest.approx(1.0, abs=1e-3)
+
+    def test_challengers_share_the_cap(self):
+        scores = [(g, 'component', 20.0) for g in (8, 9)] + \
+                 [(g, m, 1.0) for g in (8, 9) for m in ('ml', 'plbet')]
+        w = _weights(scores)
+        assert w['component'] == pytest.approx(
+            1 - DecisionSynthesisEngine.ML_WEIGHT_CAP, abs=1e-3)
+        assert w['ml'] == pytest.approx(w['plbet'])
+
+    def test_no_challengers_present(self):
+        assert _weights([], challengers=()) == {'component': 1.0}
+
+
+class TestValidation:
+    @pytest.mark.parametrize('field,value', [
+        ('p_start', float('nan')), ('p_start', 1.5), ('p60_if_start', -0.1),
+        ('xg_if_start', float('inf')), ('xa_if_start', 'Infinity'),
+        ('p_sub_appearance', True)])
+    def test_bad_values_fail_open(self, tmp_path, field, value):
+        path = tmp_path / 'feed.json'
+        rec = _player(7, **{field: value})
+        path.write_text(json.dumps({
+            'schema_version': 1, 'generated_at': NOW.isoformat(),
+            'fixtures': [_fixture(8, [rec, _player(8)], [])]}))
+        assert set(load_player_feed(8, path, now=NOW)) == {8}
+
+    def test_start_plus_sub_cannot_exceed_one(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(
+            8, [_player(1, p_start=0.8, p_sub_appearance=0.3)], [])])
+        assert load_player_feed(8, path, now=NOW) == {}
+
+
+class TestLegacyParity:
+    def test_single_challenger_matches_old_expression_exactly(self):
+        # gpt-5.6 review case: the algebraic rewrite rounded 0.5625 up
+        scores = [(g, 'component', 9.0) for g in (6, 7)] + \
+                 [(g, 'ml', 7.0) for g in (6, 7)]
+        old = round(min(0.8, (1 / 7.0) / (1 / 7.0 + 1 / 9.0)), 3)
+        assert _weights(scores)['ml'] == old
+
+
+class TestCameo:
+    def test_fed_cameo_uses_sub_appearance(self, model):
+        p, eff, fc = _setup(model)
+        fed = {'p_start': 0.0, 'p60_if_start': 0.9, 'p_sub_appearance': 0.4,
+               'xg_if_start': 0.3, 'xa_if_start': 0.1}
+        model._feed = {p['id']: fed}
+        try:
+            xp = model._component_xp(p, eff, fc)
+        finally:
+            model._feed = {}
+        # never starts: only the cameo term remains (0.4 x 1.2), not
+        # the unfed (1 - p_start) x 0.5 x 1.2 = 0.6
+        assert xp == pytest.approx(0.4 * 1.2)
+
+
+class TestPredictPass:
+    """Breakdown guard and feed reset, on the real DB with the store
+    spied out (nothing is written)."""
+
+    def test_feed_pass_stores_nothing_and_resets(self, model, monkeypatch):
+        calls = []
+        monkeypatch.setattr(model, '_store_breakdowns',
+                            lambda gw, bd: calls.append(gw))
+        gw = model.db.execute_query(
+            "SELECT MAX(event) AS gw FROM fixtures")[0]['gw']
+        plain = model.predict_gameweek(gw)
+        assert calls == [gw]
+        some = next(iter(plain))
+        fed = {some: {'p_start': 0.0, 'p60_if_start': 0.0,
+                      'p_sub_appearance': 0.0, 'xg_if_start': 0.0,
+                      'xa_if_start': 0.0}}
+        model.predict_gameweek(gw, player_feed=fed)
+        assert calls == [gw]            # feed pass did not store
+        assert model._feed == {}        # and left no feed behind
+        assert model.predict_gameweek(gw) == plain
+
+
+class _RowsDB:
+    def __init__(self, dgw_teams, team_of):
+        self.dgw_teams, self.team_of = dgw_teams, team_of
+
+    def execute_query(self, query, params=()):
+        if 'HAVING' in query:
+            return [{'team': t} for t in self.dgw_teams]
+        return [{'id': pid, 'team_id': t} for pid, t in self.team_of.items()]
+
+
+class TestDoubleGameweek:
+    def test_dgw_team_players_dropped_from_feed(self):
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng.db = _RowsDB(dgw_teams=[5], team_of={1: 5, 2: 6})
+        feed = {1: {'p_start': 1.0}, 2: {'p_start': 1.0}}
+        assert set(eng._single_fixture_only(feed, 20)) == {2}
+
+    def test_no_dgw_keeps_everything(self):
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng.db = _RowsDB(dgw_teams=[], team_of={1: 5})
+        assert set(eng._single_fixture_only({1: {}}, 8)) == {1}
+
+    def test_member_fails_open_on_db_error(self, monkeypatch):
+        import ml.prediction.player_feed as pf
+
+        class Boom:
+            def execute_query(self, *a, **k):
+                raise RuntimeError('database is locked')
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng.db = Boom()
+        monkeypatch.setattr(pf, 'load_player_feed', lambda gw: {1: {}})
+        assert eng._plbet_member(8) is None
+
+
+class TestShadowSnapshot:
+    def test_absent_member_rows_are_replaced(self, tmp_path):
+        db = Database(str(tmp_path / 'shadow.db'))
+        db.execute_update(
+            "INSERT OR REPLACE INTO gameweeks (id, name, deadline_time) "
+            "VALUES (40, 'GW40', '2099-01-01T00:00:00Z')")
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng.db = db
+        eng._store_shadow(40, {'component': {1: 2.0}, 'plbet': {1: 3.0},
+                               'blend': {1: 2.5}})
+        eng._store_shadow(40, {'component': {1: 2.1}, 'blend': {1: 2.1}})
+        models = {r['model'] for r in db.execute_query(
+            "SELECT model FROM prediction_shadow WHERE gameweek = 40")}
+        assert models == {'component', 'blend'}

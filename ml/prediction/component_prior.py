@@ -478,8 +478,17 @@ class ComponentColdStart:
         return None
 
     # ------------------------------------------------------------------
-    def predict_gameweek(self, gameweek: int) -> Dict[int, float]:
-        """Return {player_id: xP} for every available player."""
+    def predict_gameweek(self, gameweek: int,
+                         player_feed: Optional[Dict[int, Dict]] = None
+                         ) -> Dict[int, float]:
+        """Return {player_id: xP} for every available player.
+
+        `player_feed` (ml/prediction/player_feed.py, plbet contract v3)
+        substitutes plbet's per-player start, 60-minute, sub-appearance,
+        xG and xA inputs where present — the 'plbet' ensemble member.
+        Such a run does not store breakdowns: component_breakdown is the
+        component member's calibration record."""
+        self._feed = player_feed or {}
         teams = {t['id']: t for t in self.db.execute_query(
             "SELECT id, code, name, short_name FROM teams")}
 
@@ -595,7 +604,9 @@ class ComponentColdStart:
         for p, xp in modeled:
             predictions[p['id']] = xp
 
-        self._store_breakdowns(gameweek, breakdowns)
+        if not self._feed:
+            self._store_breakdowns(gameweek, breakdowns)
+        self._feed = {}
         logger.info(
             f"ComponentColdStart GW{gameweek}: {len(modeled)} component-"
             f"modeled, {len(current_only)} current-season-only, "
@@ -752,6 +763,12 @@ class ComponentColdStart:
         p_start = h['_p_start']
         p60 = _p60_from_mps(mps)
         start_factor = mps / 90.0
+        # plbet member: its start / minutes / goal / assist inputs replace
+        # ours; defcon, saves, cards, bonus and clean sheets stay ours
+        pf = getattr(self, '_feed', {}).get(p['id'])
+        if pf:
+            p_start = pf['p_start']
+            p60 = pf['p60_if_start']
 
         # --- per-start expected points ---
         pts = 1.0 + p60 * 1.0                                   # appearance
@@ -764,11 +781,15 @@ class ComponentColdStart:
         xg_shrink = 1.0 if season_xg >= 4 else (0.9 if season_xg >= 1 else 0.75)
         e_goals_ps = float(h.get('expected_goals_per_90') or 0) \
             * start_factor * att_ratio * xg_shrink * cor['goals']
+        if pf:   # per start, fixture-specific (plbet team λ x share)
+            e_goals_ps = pf['xg_if_start'] * cor['goals']
         pts += e_goals_ps * GOAL_POINTS[et]
 
         e_assists_ps = float(h.get('expected_assists_per_90') or 0) \
             * start_factor * att_ratio * ASSIST_CORRECTION \
             * cor['assists']                                    # assists
+        if pf:   # Opta/Understat xA -> FPL assists
+            e_assists_ps = pf['xa_if_start'] * ASSIST_CORRECTION * cor['assists']
         pts += e_assists_ps * 3
 
         lam_concede = fc['lam']
@@ -818,7 +839,8 @@ class ComponentColdStart:
                                      else self.hist.get(p['code']))
 
         # --- blend start and bench-cameo scenarios ---
-        xp = p_start * pts + (1 - p_start) * 0.5 * 1.2
+        p_cameo = pf['p_sub_appearance'] if pf else (1 - p_start) * 0.5
+        xp = p_start * pts + p_cameo * 1.2
 
         xp *= fc['venue']
 

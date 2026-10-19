@@ -146,21 +146,29 @@ class DecisionSynthesisEngine:
         # live season aggregates, so no retroactive test of it is honest —
         # the hard switch at 6 GWs it replaces would have handed over on
         # faith.
+        # A third member (contract v3): the component prior with plbet's
+        # per-player start/minutes/goal/assist inputs substituted. Same
+        # earn-your-weight rule as ML.
         members: Dict[str, Dict[int, float]] = {}
         members['component'] = self._component_member(gameweek)
         ml = self._ml_member(gameweek)
         if ml:
             members['ml'] = ml
+        plbet = self._plbet_member(gameweek)
+        if plbet:
+            members['plbet'] = plbet
 
-        w_ml = self._ml_blend_weight() if 'ml' in members else 0.0
-        if w_ml > 0:
-            comp, mlp = members['component'], members['ml']
+        weights = self._blend_weights(
+            [m for m in self.CHALLENGERS if m in members])
+        if len(weights) > 1:
+            pids = set().union(*(members[m] for m in weights))
             predictions = {
-                pid: (1 - w_ml) * comp.get(pid, 0.0) + w_ml * mlp.get(pid, 0.0)
-                for pid in set(comp) | set(mlp)
+                pid: sum(w * members[m].get(pid, 0.0)
+                         for m, w in weights.items())
+                for pid in pids
             }
-            logger.info(f"DecisionSynthesis: blend GW{gameweek} "
-                        f"w_ml={w_ml:.2f} (component {1 - w_ml:.2f})")
+            logger.info(f"DecisionSynthesis: blend GW{gameweek} " + ", ".join(
+                f"{m}={w:.2f}" for m, w in weights.items()))
         else:
             predictions = members['component']
         members['blend'] = predictions
@@ -168,7 +176,8 @@ class DecisionSynthesisEngine:
         self._store_shadow(gameweek, members)
         self._store_predictions(predictions, gameweek)
         print(f"\n📊 Predictions GW{gameweek}: {len(predictions)} players "
-              f"(ML weight {w_ml:.2f}, members: {', '.join(sorted(members))})")
+              f"(weights {', '.join(f'{m} {w:.2f}' for m, w in weights.items())}; "
+              f"members: {', '.join(sorted(members))})")
         return predictions
 
     # ------------------------------------------------------------------
@@ -195,6 +204,53 @@ class DecisionSynthesisEngine:
         except Exception as e:
             logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
         return self._apply_dgw_multiplier(predictions, gameweek)
+
+    def _plbet_member(self, gameweek: int) -> Optional[Dict[int, float]]:
+        """Component prior with plbet's per-player inputs (contract v3,
+        ml/prediction/player_feed.py), GW totals; None when the feed has
+        nothing usable for this GW (it covers only each team's next
+        fixture) or anything fails. Players the feed lacks keep the
+        component's inputs (their outputs can still shift slightly: the
+        price-prior curve is refitted on the fed predictions).
+        FIREWALL: its scores stay internal — see player_feed.py."""
+        try:
+            from ml.prediction.player_feed import load_player_feed
+            feed = self._single_fixture_only(load_player_feed(gameweek), gameweek)
+            if not feed:
+                return None
+            from ml.prediction.component_prior import ComponentColdStart
+            if not hasattr(self, '_component_prior'):
+                self._component_prior = ComponentColdStart(self.db)
+            predictions = self._component_prior.predict_gameweek(
+                gameweek, player_feed=feed)
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: plbet member failed: {e}")
+            return None
+        try:
+            predictions = self.news_adjuster.adjust_predictions(
+                predictions, gameweek, apply_fpl_status=False)
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
+        return self._apply_dgw_multiplier(predictions, gameweek)
+
+    def _single_fixture_only(self, feed: Dict[int, Dict],
+                             gameweek: int) -> Dict[int, Dict]:
+        """The feed describes one fixture and _apply_dgw_multiplier would
+        double it, so double-gameweek teams keep the component's inputs."""
+        if not feed:
+            return feed
+        dgw_teams = {r['team'] for r in self.db.execute_query("""
+            SELECT team FROM (
+                SELECT team_h AS team FROM fixtures WHERE event = ?
+                UNION ALL
+                SELECT team_a FROM fixtures WHERE event = ?)
+            GROUP BY team HAVING COUNT(*) > 1""", (gameweek, gameweek))}
+        if not dgw_teams:
+            return feed
+        team_of = {r['id']: r['team_id'] for r in self.db.execute_query(
+            "SELECT id, team_id FROM players")}
+        return {pid: rec for pid, rec in feed.items()
+                if team_of.get(pid) not in dgw_teams}
 
     def _ml_member(self, gameweek: int) -> Optional[Dict[int, float]]:
         """Stacked-ensemble xP, GW totals, or None when the models cannot
@@ -246,35 +302,62 @@ class DecisionSynthesisEngine:
         # MAE -20%, top-15 no-shows -48%.
         return self._apply_play_probability(predictions, gameweek)
 
-    # Blend-weight policy: inverse-MSE over the last ML_BLEND_WINDOW
-    # scored GWs where both members were scored, zero until
-    # ML_MIN_SCORED_GWS exist, capped so the component prior always keeps
+    # Blend-weight policy: inverse-MSE. Each challenger is compared with
+    # the component over the last ML_BLEND_WINDOW GWs where both were
+    # scored, gets nothing until ML_MIN_SCORED_GWS such GWs exist, and the
+    # challengers together are capped so the component prior always keeps
     # a voice (bead ptwr item 4: permanent ensemble member + sanity floor).
+    # With one challenger this is exactly (1/mse_m) / (1/mse_m + 1/mse_c).
+    CHALLENGERS = ('ml', 'plbet')
     ML_BLEND_WINDOW = 3
     ML_MIN_SCORED_GWS = 2
     ML_WEIGHT_CAP = 0.8
 
-    def _ml_blend_weight(self) -> float:
+    def _blend_weights(self, challengers) -> Dict[str, float]:
+        """{member: weight} summing to 1; 'component' always present,
+        challengers only once they have earned weight."""
+        if not challengers:
+            return {'component': 1.0}
         try:
-            rows = self.db.execute_query("""
-                SELECT gameweek, model, mse FROM model_scores
-                WHERE model IN ('component', 'ml')
-                ORDER BY gameweek DESC""")
+            rows = self.db.execute_query(
+                "SELECT gameweek, model, mse FROM model_scores "
+                "WHERE model IN ({}) ORDER BY gameweek DESC".format(
+                    ', '.join('?' * (len(challengers) + 1))),
+                ('component', *challengers))
         except Exception:
-            return 0.0      # table not created until the first scoring run
+            return {'component': 1.0}   # no scoring run yet
         by_gw: Dict[int, Dict[str, float]] = {}
         for r in rows:
             by_gw.setdefault(r['gameweek'], {})[r['model']] = r['mse']
-        both = [g for g in sorted(by_gw, reverse=True)
-                if 'component' in by_gw[g] and 'ml' in by_gw[g]
-                and by_gw[g]['component'] and by_gw[g]['ml']]
-        both = both[:self.ML_BLEND_WINDOW]
-        if len(both) < self.ML_MIN_SCORED_GWS:
-            return 0.0
-        mse_c = sum(by_gw[g]['component'] for g in both) / len(both)
-        mse_m = sum(by_gw[g]['ml'] for g in both) / len(both)
-        w = (1 / mse_m) / (1 / mse_m + 1 / mse_c)
-        return round(min(self.ML_WEIGHT_CAP, w), 3)
+        # each challenger's (component MSE, own MSE) over the shared window
+        rel: Dict[str, tuple] = {}
+        for m in challengers:
+            both = [g for g in sorted(by_gw, reverse=True)
+                    if by_gw[g].get('component') and by_gw[g].get(m)]
+            both = both[:self.ML_BLEND_WINDOW]
+            if len(both) < self.ML_MIN_SCORED_GWS:
+                continue
+            mse_c = sum(by_gw[g]['component'] for g in both) / len(both)
+            mse_m = sum(by_gw[g][m] for g in both) / len(both)
+            rel[m] = (mse_c, mse_m)
+        if not rel:
+            return {'component': 1.0}
+        if len(rel) == 1:
+            # the original two-member expression, so weights match it exactly
+            (m, (mse_c, mse_m)), = rel.items()
+            w = {m: (1 / mse_m) / (1 / mse_m + 1 / mse_c)}
+        else:
+            ratio = {m: c / x for m, (c, x) in rel.items()}
+            total = 1.0 + sum(ratio.values())
+            w = {m: r / total for m, r in ratio.items()}
+        share = sum(w.values())
+        if share > self.ML_WEIGHT_CAP:
+            w = {m: v * self.ML_WEIGHT_CAP / share for m, v in w.items()}
+        w = {m: round(v, 3) for m, v in w.items()}
+        return {'component': round(1.0 - sum(w.values()), 3), **w}
+
+    def _ml_blend_weight(self) -> float:
+        return self._blend_weights(['ml']).get('ml', 0.0)
 
     def _season_has_history(self) -> bool:
         rows = self.db.execute_query(
@@ -285,8 +368,10 @@ class DecisionSynthesisEngine:
         """Persist each member's predictions for post-GW scoring. Only
         BEFORE the gameweek's deadline — a prediction written after it
         (daily jobs re-predicting a live GW) would score with hindsight.
-        Re-predicting overwrites, so the last pre-deadline pass is what
-        gets scored."""
+        Re-predicting replaces the GW's whole snapshot — including members
+        absent from this pass — so exactly the last pre-deadline pass is
+        what gets scored (a member that dropped out must not be scored on
+        predictions the deployed blend never used)."""
         try:
             dl = self.db.execute_query(
                 "SELECT deadline_time FROM gameweeks WHERE id = ?", (gameweek,))
@@ -306,9 +391,8 @@ class DecisionSynthesisEngine:
                     PRIMARY KEY (gameweek, player_id, model)
                 )""")
             with self.db.get_connection() as conn:
-                for model in members:
-                    conn.execute("DELETE FROM prediction_shadow "
-                                 "WHERE gameweek = ? AND model = ?", (gameweek, model))
+                conn.execute("DELETE FROM prediction_shadow WHERE gameweek = ?",
+                             (gameweek,))
                 conn.executemany(
                     "INSERT INTO prediction_shadow "
                     "(gameweek, player_id, model, xp) VALUES (?, ?, ?, ?)",

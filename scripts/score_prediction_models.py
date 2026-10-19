@@ -5,9 +5,11 @@ Score each prediction-ensemble member against actual points (ron_clanker-ptwr).
 The synthesis engine writes every member's decision-time predictions
 (component prior, ML ensemble, and the blend actually deployed) to
 prediction_shadow. After a gameweek completes this script scores them
-and records model_scores rows; the engine's blend weight for the ML
-member is inverse-MSE over recent scored GWs (agents/synthesis/engine.py
-_ml_blend_weight), so these rows ARE the handover mechanism.
+and records model_scores rows; the engine's blend weight for each
+challenger (ML, plbet) is inverse-MSE over recent scored GWs
+(agents/synthesis/engine.py _blend_weights), so these rows ARE the
+handover mechanism. plbet-member rows are internal only (FIREWALL,
+docs/INTERFACE_PLBET.md).
 
 Scoring universe: players any member rated at >= DECISION_XP — the pool
 selection decisions are made from. The long tail of fringe players both
