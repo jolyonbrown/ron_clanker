@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from ml.prediction.availability import availability_factor, deadlines_for
+from ml.prediction.player_feed import availability_category
 
 logger = logging.getLogger('ron_clanker.component_prior')
 
@@ -766,6 +767,11 @@ class ComponentColdStart:
         # plbet member: its start / minutes / goal / assist inputs replace
         # ours; defcon, saves, cards, bonus and clean sheets stay ours
         pf = getattr(self, '_feed', {}).get(p['id'])
+        if pf and pf.get('news') and pf.get('category') != availability_category(
+                p.get('status'), p.get('chance_of_playing_next_round')):
+            # Ron's flags moved since plbet's fetch: its news values are
+            # stale, the plain ones take Ron's availability
+            pf = pf.get('plain')
         if pf:
             p_start = pf['p_start']
             p60 = pf['p60_if_start']

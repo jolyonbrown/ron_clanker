@@ -11,7 +11,7 @@ import pytest
 from agents.synthesis.engine import DecisionSynthesisEngine
 from data.database import Database
 from ml.prediction.component_prior import ComponentColdStart, ASSIST_CORRECTION
-from ml.prediction.player_feed import load_player_feed
+from ml.prediction.player_feed import availability_category, load_player_feed
 
 NOW = datetime(2026, 10, 20, 12, 0, tzinfo=timezone.utc)
 
@@ -338,6 +338,18 @@ class TestNewsLoader:
         assert rec['xa_if_start'] == pytest.approx(0.15)
         assert rec['p60_if_start'] == pytest.approx(0.95)   # plain: no news p60
         assert rec['sub_unmarked'] is True                  # unmarked file
+        assert rec['category'] == 'D50'
+        assert rec['plain']['p_start'] == pytest.approx(0.9)
+        assert rec['plain']['news'] is False
+
+    def test_not_in_fpl_counts_as_ok(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1, category='NOT_IN_FPL'))])
+        assert load_player_feed(8, path, now=NOW)[1]['category'] == 'OK'
+
+    @pytest.mark.parametrize('cat', [None, 3, ['OK']])
+    def test_news_without_category_uses_plain(self, tmp_path, cat):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1, category=cat))])
+        assert load_player_feed(8, path, now=NOW)[1]['news'] is False
 
     @pytest.mark.parametrize('kw', [
         {'run_news': {'status': 'off', 'reason': 'fetch'}},
@@ -437,7 +449,7 @@ class TestNewsAvailability:
 
     def _fed(self, **kw):
         rec = {'p_start': 0.4, 'p60_if_start': 0.9, 'p_sub_appearance': 0.3,
-               'xg_if_start': 0.3, 'xa_if_start': 0.1}
+               'xg_if_start': 0.3, 'xa_if_start': 0.1, 'category': 'OK'}
         rec.update(kw)
         return rec
 
@@ -488,3 +500,55 @@ class TestNewsAvailability:
         doubtful = [mk(i, 120, 0.3, 0.5) for i in range(5)]
         assert model._fit_price_curves(base + doubtful)[3] != \
             model._fit_price_curves(base)[3]
+
+    def test_ron_flag_disagreeing_uses_plain_values(self, model):
+        """Ron re-collects FPL first, so a category mismatch means plbet's
+        news predates Ron's flags: plain values, Ron's availability."""
+        p, eff, fc = _setup(model)
+        plain = self._fed(news=False, p_start=0.9, category=None)
+        news = self._fed(news=True, p_start=0.4, category='OK', plain=plain)
+        p.update(status='i', chance_of_playing_next_round=0, _avail=0.0)
+        model._feed = {p['id']: news}
+        try:
+            assert model._component_xp(p, eff, fc) == 0.0
+            p.update(status='d', chance_of_playing_next_round=50, _avail=0.5)
+            via_news = model._component_xp(p, eff, fc)
+            model._feed = {p['id']: plain}
+            assert via_news == pytest.approx(model._component_xp(p, eff, fc))
+        finally:
+            model._feed = {}
+
+    def test_disagreement_without_plain_uses_ron_inputs(self, model):
+        p, eff, fc = _setup(model)
+        p.update(status='d', chance_of_playing_next_round=75, _avail=0.75)
+        base = model._component_xp(p, eff, fc)
+        model._feed = {p['id']: self._fed(news=True, category='OK', plain=None)}
+        try:
+            assert model._component_xp(p, eff, fc) == pytest.approx(base)
+        finally:
+            model._feed = {}
+
+    def test_agreeing_flag_keeps_news(self, model):
+        p, eff, fc = _setup(model)
+        p.update(status='d', chance_of_playing_next_round=75, _avail=0.75)
+        news = self._fed(news=True, category='D75',
+                         plain=self._fed(news=False, p_start=0.9))
+        model._feed = {p['id']: news}
+        try:
+            got = model._component_xp(p, eff, fc)
+        finally:
+            model._feed = {}
+        p['_avail'] = 1.0
+        model._feed = {p['id']: news}
+        try:
+            assert got == pytest.approx(model._component_xp(p, eff, fc))
+        finally:
+            model._feed = {}
+
+
+@pytest.mark.parametrize('status, chance, cat', [
+    ('a', None, 'OK'), ('a', 100, 'OK'), ('d', 75, 'D75'), ('d', 50, 'D50'),
+    ('i', 25, 'D25'), ('i', 0, 'OUT'), ('i', None, 'OUT'), ('s', 100, 'OUT'),
+    ('n', None, 'OUT'), ('u', None, 'OUT'), ('a', 0, 'OUT'), ('d', None, 'OK')])
+def test_availability_category_matches_plbet_rule(status, chance, cat):
+    assert availability_category(status, chance) == cat

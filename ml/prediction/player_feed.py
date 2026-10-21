@@ -28,7 +28,10 @@ same way with Ron's own availability as a: rate = p_sub / (1 - p_start).
 
 News is used only for the model Ron knows (NEWS_MODELS) and when plbet
 fetched it from FPL within NEWS_MAX_AGE; otherwise the plain fields and
-Ron's availability apply.
+Ron's availability apply. Each news record also carries its category
+and the row's plain record: the component prior uses the news values
+only while Ron's own (fresher at pipeline time — it re-collects FPL data
+first) flags put the player in the same category, else the plain ones.
 
 Fail-open everywhere: a missing, stale, unparseable or wrong-version
 file, or a side that is not 'ok', yields no records and Ron's own
@@ -71,6 +74,18 @@ PROBABILITIES = ('p_start', 'p60_if_start', 'p_sub_appearance')
 MAX_RATE = 3.0
 
 
+def availability_category(status: Optional[str],
+                          chance: Optional[int]) -> str:
+    """plbet's news category rule (contract v3, xi-start-v2) applied to
+    Ron's players row: D25/D50/D75 by chance regardless of status; OUT
+    for chance 0, or no chance / 100 with status i, s, u or n; else OK."""
+    if chance in (25, 50, 75):
+        return f'D{chance}'
+    if chance == 0 or (chance in (None, 100) and status in ('i', 's', 'u', 'n')):
+        return 'OUT'
+    return 'OK'
+
+
 def _validated(pl: Dict) -> Optional[Dict[str, float]]:
     """The record's fields as floats, or None if any is missing, not a
     finite number, or out of range (probabilities in [0, 1], rates in
@@ -105,7 +120,16 @@ def _news_validated(pl: Dict, sub_ok: bool) -> Optional[tuple]:
                       'p60_if_start': pl.get('p60_if_start')})
     if rec is None:
         return None
+    cat = news.get('category')
+    if not isinstance(cat, str):
+        return None
     rec['news'] = True
+    # NOT_IN_FPL (no club link) has availability 1, like OK
+    rec['category'] = 'OK' if cat == 'NOT_IN_FPL' else cat
+    plain = _validated(pl)
+    if plain is not None:
+        plain['news'] = False
+    rec['plain'] = plain        # used if Ron's flags disagree
     if not sub_ok:
         rec['sub_unmarked'] = True
     return el, rec
