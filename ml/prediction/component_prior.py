@@ -843,10 +843,13 @@ class ComponentColdStart:
         avail = p.get('_avail', 1.0)
         if pf and pf.get('news'):
             # plbet's news-aware inputs already include FPL availability,
-            # so it is not applied again — except to a plain cameo term
-            # (see player_feed.NEWS_SUB_MODELS)
-            if 'p_sub_plain' in pf:
-                p_cameo = min(pf['p_sub_plain'], 1.0 - p_start) * avail
+            # so it is not applied again. Unmarked files' cameo ignores
+            # it (player_feed.NEWS_SUB_COMPOSITIONS): rebuild it as
+            # (a - p') x rate with Ron's availability as a.
+            if pf.get('sub_unmarked'):
+                rate = (pf['p_sub_appearance'] / (1.0 - p_start)
+                        if p_start < 1.0 else 0.0)
+                p_cameo = max(0.0, avail - p_start) * rate
             avail = 1.0
         xp = p_start * pts + p_cameo * 1.2
 

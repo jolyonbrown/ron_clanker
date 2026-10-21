@@ -23,8 +23,12 @@ Exception, the cameo term: xi-start-v2's news.p_sub_appearance is
 player gets nearly his full sub rate). plbet fixed it as
 (a - news.p_start) x rate and marks fixed files with payload
 news.composition in NEWS_SUB_COMPOSITIONS. Unmarked files' news records
-also carry the plain p_sub_plain, and the component prior uses that with
-Ron's own availability for the cameo term only.
+are flagged sub_unmarked, and the component prior rebuilds the cameo the
+same way with Ron's own availability as a: rate = p_sub / (1 - p_start).
+
+News is used only for the model Ron knows (NEWS_MODELS) and when plbet
+fetched it from FPL within NEWS_MAX_AGE; otherwise the plain fields and
+Ron's availability apply.
 
 Fail-open everywhere: a missing, stale, unparseable or wrong-version
 file, or a side that is not 'ok', yields no records and Ron's own
@@ -56,6 +60,11 @@ NEWS_FIELDS = ('p_start', 'p_sub_appearance', 'xg_if_start', 'xa_if_start')
 # payload news.composition values whose news.p_sub_appearance accounts
 # for availability (plbet fix, 2026-10-21); earlier files lack the key
 NEWS_SUB_COMPOSITIONS = frozenset({'player-outlook-news-v2'})
+# news overlay models whose semantics Ron implements
+NEWS_MODELS = frozenset({'xi-start-v2'})
+# plbet re-fetches FPL every 3h; older news may predate a fresh flag
+# that Ron's own availability already has
+NEWS_MAX_AGE = timedelta(hours=6)
 
 PROBABILITIES = ('p_start', 'p60_if_start', 'p_sub_appearance')
 # per-start expected goals/assists above this are not a real player
@@ -85,8 +94,7 @@ def _news_validated(pl: Dict, sub_ok: bool) -> Optional[tuple]:
     """(fpl_element, record) from the player's news object, or None.
     The news link (news.fpl_element) identifies it: it can briefly
     differ from the plain link after a registration or transfer.
-    Unless sub_ok, the record also needs a valid plain p_sub_appearance
-    (p_sub_plain) for the cameo term."""
+    Unless sub_ok, the record is flagged sub_unmarked (see module doc)."""
     news = pl.get('news')
     if not isinstance(news, dict):
         return None
@@ -99,16 +107,28 @@ def _news_validated(pl: Dict, sub_ok: bool) -> Optional[tuple]:
         return None
     rec['news'] = True
     if not sub_ok:
-        plain = pl.get('p_sub_appearance')
-        if (isinstance(plain, bool) or not isinstance(plain, (int, float))
-                or not 0.0 <= plain <= 1.0):
-            return None
-        rec['p_sub_plain'] = float(plain)
+        rec['sub_unmarked'] = True
     return el, rec
 
 
 def _is_on(block) -> bool:
     return isinstance(block, dict) and block.get('status') == 'on'
+
+
+def _news_run(block, now: datetime) -> tuple:
+    """(news usable, sub values usable) for the payload news block."""
+    if not _is_on(block) or block.get('model') not in NEWS_MODELS:
+        return False, False
+    fetched = block.get('fpl_fetched_at')
+    if not isinstance(fetched, str):
+        return False, False
+    fetched = datetime.fromisoformat(fetched.replace('Z', '+00:00'))
+    if not timedelta(hours=-1) <= now - fetched <= NEWS_MAX_AGE:
+        logger.warning(f"player feed news fetched {block['fpl_fetched_at']} "
+                       f"— too old, plain fields used")
+        return False, False
+    comp = block.get('composition')
+    return True, isinstance(comp, str) and comp in NEWS_SUB_COMPOSITIONS
 
 
 def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
@@ -136,11 +156,14 @@ def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
         if now - generated > MAX_AGE:
             logger.warning(f"player feed stale (generated {data['generated_at']}) — ignored")
             return {}
-        news_run = _is_on(data.get('news'))
-        sub_ok = news_run and (data['news'].get('composition')
-                             in NEWS_SUB_COMPOSITIONS)
+        try:
+            news_run, sub_ok = _news_run(data.get('news'), now)
+        except Exception as e:          # bad news block: plain fields only
+            logger.warning(f"player feed news block unusable: {e}")
+            news_run = sub_ok = False
         out: Dict[int, Dict] = {}
         news_out: Dict[int, Dict] = {}
+        relinked = set()                # plain links the news link replaced
         for fx in data.get('fixtures', []):
             if fx.get('gameweek') != gameweek:
                 continue
@@ -153,6 +176,8 @@ def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
                         hit = _news_validated(pl, sub_ok)
                         if hit and hit[0] not in news_out:
                             news_out[hit[0]] = hit[1]
+                            if pl.get('fpl_element') not in (None, hit[0]):
+                                relinked.add(pl.get('fpl_element'))
                     el = pl.get('fpl_element')
                     if el is None or el in out:
                         # unlinked; or a DGW's second listing (only the
@@ -164,7 +189,12 @@ def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
                     rec['news'] = False
                     out[int(el)] = rec
         # a news record supersedes the plain one for the same element;
-        # unflagged, unlinked or invalid news leaves the plain one
+        # unflagged, unlinked or invalid news leaves the plain one. A
+        # plain link the fresher news link replaced would feed the same
+        # player twice, so it goes (an element with its own news record
+        # gets it back from the update).
+        for el in relinked:
+            out.pop(el, None)
         out.update(news_out)
         if out:
             logger.info(f"player feed: {len(out)} players for GW{gameweek} "
