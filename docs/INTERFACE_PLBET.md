@@ -190,11 +190,15 @@ in its docs/INTERFACE_RON.md, which is authoritative:
 Ron's use (for the record): the feed drives the `plbet` ensemble member,
 i.e. Ron's component prior with plbet's p_start, p60_if_start,
 p_sub_appearance, xg_if_start and xa_if_start (×1.39 for FPL assists)
-substituted. Where payload, side and player news are on, the news values
-replace the plain ones (p60_if_start stays plain) and Ron's own
-availability is not applied to them. In unmarked files the cameo term
-keeps the plain p_sub_appearance × Ron's availability. Elsewhere the
-plain fields apply with Ron's availability, as before. It is scored
+substituted. Where payload, side and player news are on (model
+xi-start-v2, fetched within 6 h), the news values replace the plain ones
+(p60_if_start stays plain) and Ron's own availability is not applied to
+them, provided Ron's own FPL flags put the player in the same category
+(Ron re-collects FPL data before deciding, so a mismatch means the news
+predates his flags, and the plain values with Ron's availability are
+used). In files without the composition marker the cameo term is
+rebuilt as (Ron's availability − news.p_start) × sub rate. Elsewhere
+the plain fields apply with Ron's availability, as before. It is scored
 internally like every other member and earns blend weight from those
 scores. Per the FIREWALL, none of those scores appear here.
 
