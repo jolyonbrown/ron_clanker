@@ -11,6 +11,21 @@ against 2026-27 outcomes. Internal scoring (prediction_shadow,
 model_scores) is allowed — plbet's DB access is limited to players,
 teams and fixtures.
 
+News-aware fields (xi-start-v2, additive): where plbet's news overlay
+is on (payload, side and player), its start / sub / goal / assist
+values already include FPL availability, so the record is marked
+news=True and the component prior must NOT apply chance_of_playing to
+it again. Elsewhere the plain history-only fields are used with news=False
+and Ron's own availability applies, as before.
+
+Exception, the cameo term: xi-start-v2's news.p_sub_appearance is
+(1 - news.p_start) x rate, so it RISES when a player is ruled out (an OUT
+player gets nearly his full sub rate). plbet fixed it as
+(a - news.p_start) x rate and marks fixed files with payload
+news.composition in NEWS_SUB_COMPOSITIONS. Unmarked files' news records
+also carry the plain p_sub_plain, and the component prior uses that with
+Ron's own availability for the cameo term only.
+
 Fail-open everywhere: a missing, stale, unparseable or wrong-version
 file, or a side that is not 'ok', yields no records and Ron's own
 numbers stand.
@@ -33,6 +48,14 @@ MAX_AGE = timedelta(hours=24)
 FIELDS = ('p_start', 'p60_if_start', 'p_sub_appearance',
           'xg_if_start', 'xa_if_start')
 
+
+# fields the news object replaces; p60_if_start has no news version
+# (availability does not change the conditional minutes model)
+NEWS_FIELDS = ('p_start', 'p_sub_appearance', 'xg_if_start', 'xa_if_start')
+
+# payload news.composition values whose news.p_sub_appearance accounts
+# for availability (plbet fix, 2026-10-21); earlier files lack the key
+NEWS_SUB_COMPOSITIONS = frozenset({'player-outlook-news-v2'})
 
 PROBABILITIES = ('p_start', 'p60_if_start', 'p_sub_appearance')
 # per-start expected goals/assists above this are not a real player
@@ -58,11 +81,43 @@ def _validated(pl: Dict) -> Optional[Dict[str, float]]:
     return rec
 
 
+def _news_validated(pl: Dict, sub_ok: bool) -> Optional[tuple]:
+    """(fpl_element, record) from the player's news object, or None.
+    The news link (news.fpl_element) identifies it: it can briefly
+    differ from the plain link after a registration or transfer.
+    Unless sub_ok, the record also needs a valid plain p_sub_appearance
+    (p_sub_plain) for the cameo term."""
+    news = pl.get('news')
+    if not isinstance(news, dict):
+        return None
+    el = news.get('fpl_element')
+    if isinstance(el, bool) or not isinstance(el, int):
+        return None
+    rec = _validated({**{k: news.get(k) for k in NEWS_FIELDS},
+                      'p60_if_start': pl.get('p60_if_start')})
+    if rec is None:
+        return None
+    rec['news'] = True
+    if not sub_ok:
+        plain = pl.get('p_sub_appearance')
+        if (isinstance(plain, bool) or not isinstance(plain, (int, float))
+                or not 0.0 <= plain <= 1.0):
+            return None
+        rec['p_sub_plain'] = float(plain)
+    return el, rec
+
+
+def _is_on(block) -> bool:
+    return isinstance(block, dict) and block.get('status') == 'on'
+
+
 def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
                      now: Optional[datetime] = None) -> Dict[int, Dict]:
     """{fpl_element: {p_start, p60_if_start, p_sub_appearance,
-    xg_if_start, xa_if_start}} for players whose team's next fixture is
-    in `gameweek` and whose side is 'ok'. Empty dict on any problem."""
+    xg_if_start, xa_if_start, news}} for players whose team's next
+    fixture is in `gameweek` and whose side is 'ok'. news=True records
+    carry plbet's availability-aware values; news=False the plain ones.
+    Empty dict on any problem."""
     now = now or datetime.now(timezone.utc)
     try:
         data = json.loads(Path(path).read_text())
@@ -81,14 +136,23 @@ def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
         if now - generated > MAX_AGE:
             logger.warning(f"player feed stale (generated {data['generated_at']}) — ignored")
             return {}
+        news_run = _is_on(data.get('news'))
+        sub_ok = news_run and (data['news'].get('composition')
+                             in NEWS_SUB_COMPOSITIONS)
         out: Dict[int, Dict] = {}
+        news_out: Dict[int, Dict] = {}
         for fx in data.get('fixtures', []):
             if fx.get('gameweek') != gameweek:
                 continue
             for side in (fx.get('sides') or {}).values():
                 if side.get('status') != 'ok':
                     continue
+                news_side = news_run and _is_on(side.get('news'))
                 for pl in side.get('players', []):
+                    if news_side:
+                        hit = _news_validated(pl, sub_ok)
+                        if hit and hit[0] not in news_out:
+                            news_out[hit[0]] = hit[1]
                     el = pl.get('fpl_element')
                     if el is None or el in out:
                         # unlinked; or a DGW's second listing (only the
@@ -97,10 +161,15 @@ def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
                     rec = _validated(pl)
                     if rec is None:
                         continue
+                    rec['news'] = False
                     out[int(el)] = rec
+        # a news record supersedes the plain one for the same element;
+        # unflagged, unlinked or invalid news leaves the plain one
+        out.update(news_out)
         if out:
             logger.info(f"player feed: {len(out)} players for GW{gameweek} "
-                        f"(generated {data['generated_at']})")
+                        f"({len(news_out)} news-aware; "
+                        f"generated {data['generated_at']})")
         return out
     except Exception as e:
         logger.warning(f"player feed malformed: {e}")

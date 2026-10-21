@@ -161,12 +161,42 @@ Later fields are additive and need no version bump.
   - This is enforced in code: `fpl_bridge.ron_connect` installs a SQLite authorizer that denies every other table, PRAGMA, ATTACH and any write.
 - **Jolyon sees both projects.** Whether he relays anything is his call, not a breach by either side.
 
+#### News-aware outlook (xi-start-v2, additive, 21 Oct 2026)
+
+Summary of plbet's section "News-aware outlook (xi-start-v2, additive)"
+in its docs/INTERFACE_RON.md, which is authoritative:
+
+- The payload, every side and every player gain a `news` object. Contract v3
+  and schema_version 1 are unchanged, and no plain field changed meaning.
+- Player `news` (null when its side's news is off) carries `category`
+  (OUT/D25/D50/D75/OK/NOT_IN_FPL), its own `fpl_element` (use it with the
+  news fields; it can briefly differ from the plain link), and p_start,
+  goal/assist shares, xg_if_start, xa_if_start, p_score(_if_start),
+  p_assist(_if_start) and p_sub_appearance recomposed over the
+  news-adjusted expected XI. There is no news p60_if_start.
+- **Do not apply chance_of_playing again to the news fields**: they already
+  include FPL availability (fitted rates OUT 0.0186, D25 0.0400,
+  D50 0.4196, D75 0.7101, otherwise 1), fetched by plbet directly from FPL
+  each run. The plain fields stay history-only.
+- News is off, with a reason, around deadline rollovers, on fetch or
+  identity failures, and for fixtures that are not the flagged round.
+- Files whose news.p_sub_appearance accounts for availability,
+  (a − news.p_start) × sub rate, carry payload
+  `news.composition == "player-outlook-news-v2"`. In files without
+  that key, news.p_sub_appearance rises for unavailable players and is not
+  to be used.
+- The FIREWALL covers every news field.
+
 Ron's use (for the record): the feed drives the `plbet` ensemble member,
 i.e. Ron's component prior with plbet's p_start, p60_if_start,
 p_sub_appearance, xg_if_start and xa_if_start (×1.39 for FPL assists)
-substituted. It is scored internally like every other member and earns
-blend weight from those scores. Per the FIREWALL, none of those scores
-appear here.
+substituted. Where payload, side and player news are on, the news values
+replace the plain ones (p60_if_start stays plain) and Ron's own
+availability is not applied to them. In unmarked files the cameo term
+keeps the plain p_sub_appearance × Ron's availability. Elsewhere the
+plain fields apply with Ron's availability, as before. It is scored
+internally like every other member and earns blend weight from those
+scores. Per the FIREWALL, none of those scores appear here.
 
 ### Ron → plbet: player availability (team news)
 

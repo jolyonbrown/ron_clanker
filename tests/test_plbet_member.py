@@ -298,3 +298,152 @@ class TestShadowSnapshot:
         models = {r['model'] for r in db.execute_query(
             "SELECT model FROM prediction_shadow WHERE gameweek = 40")}
         assert models == {'component', 'blend'}
+
+
+# --- news-aware fields (xi-start-v2, additive) ----------------------------
+
+def _news(el, **kw):
+    rec = {'category': 'D50', 'fpl_element': el, 'p_start': 0.3,
+           'p_sub_appearance': 0.25, 'xg_if_start': 0.5, 'xa_if_start': 0.15}
+    rec.update(kw)
+    return rec
+
+
+def _news_feed(tmp_path, players, run_news=None, side_news='on',
+               composition=None):
+    run = {'model': 'xi-start-v2', 'status': 'on', 'reason': None}
+    if composition:
+        run['composition'] = composition
+    if run_news is not None:
+        run = run_news
+    fx = {'gameweek': 8, 'sides': {
+        'home': {'status': 'ok', 'news': {'status': side_news},
+                 'players': players},
+        'away': {'status': 'ok', 'news': {'status': 'on'}, 'players': []}}}
+    path = tmp_path / 'feed.json'
+    path.write_text(json.dumps({'schema_version': 1,
+                                'generated_at': NOW.isoformat(),
+                                'news': run, 'fixtures': [fx]}))
+    return path
+
+
+class TestNewsLoader:
+    def test_news_values_replace_plain(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1))])
+        rec = load_player_feed(8, path, now=NOW)[1]
+        assert rec['news'] is True
+        assert rec['p_start'] == pytest.approx(0.3)
+        assert rec['xg_if_start'] == pytest.approx(0.5)
+        assert rec['xa_if_start'] == pytest.approx(0.15)
+        assert rec['p60_if_start'] == pytest.approx(0.95)   # plain: no news p60
+        assert rec['p_sub_plain'] == pytest.approx(0.05)    # unmarked file
+
+    @pytest.mark.parametrize('kw', [
+        {'run_news': {'status': 'off', 'reason': 'fetch'}},
+        {'side_news': 'off'}])
+    def test_news_off_uses_plain(self, tmp_path, kw):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1))], **kw)
+        rec = load_player_feed(8, path, now=NOW)[1]
+        assert rec['news'] is False
+        assert rec['p_start'] == pytest.approx(0.9)
+
+    def test_payload_without_news_block_uses_plain(self, tmp_path):
+        path = _feed(tmp_path, [_fixture(8, [_player(1, news=_news(1))], [])])
+        assert load_player_feed(8, path, now=NOW)[1]['news'] is False
+
+    def test_null_player_news_uses_plain(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=None)])
+        assert load_player_feed(8, path, now=NOW)[1]['news'] is False
+
+    @pytest.mark.parametrize('bad', [
+        {'xg_if_start': None}, {'p_start': float('nan')},
+        {'p_start': 1.2}, {'fpl_element': None}, {'fpl_element': True},
+        {'p_start': 0.9, 'p_sub_appearance': 0.2}])
+    def test_bad_news_falls_back_to_plain(self, tmp_path, bad):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1, **bad))])
+        rec = load_player_feed(8, path, now=NOW)[1]
+        assert rec['news'] is False and rec['p_start'] == pytest.approx(0.9)
+
+    def test_bad_plain_sub_drops_unmarked_news(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, p_sub_appearance=None,
+                                             news=_news(1))])
+        assert load_player_feed(8, path, now=NOW) == {}
+
+    def test_news_link_keys_the_news_record(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=_news(2))])
+        feed = load_player_feed(8, path, now=NOW)
+        assert feed[2]['news'] is True and feed[1]['news'] is False
+
+    def test_unlinked_plain_row_can_carry_news(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(None, news=_news(5))])
+        assert load_player_feed(8, path, now=NOW)[5]['news'] is True
+
+    def test_marked_file_uses_news_sub(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1))],
+                          composition='player-outlook-news-v2')
+        rec = load_player_feed(8, path, now=NOW)[1]
+        assert 'p_sub_plain' not in rec
+        assert rec['p_sub_appearance'] == pytest.approx(0.25)
+
+    def test_unknown_composition_treated_as_unmarked(self, tmp_path):
+        path = _news_feed(tmp_path, [_player(1, news=_news(1))],
+                          composition='player-outlook-news-v9')
+        assert 'p_sub_plain' in load_player_feed(8, path, now=NOW)[1]
+
+    def test_first_news_listing_wins(self, tmp_path):
+        """A DGW's second listing must not override the next fixture."""
+        path = _news_feed(tmp_path, [_player(1, news=_news(1, p_start=0.3)),
+                                     _player(1, news=_news(1, p_start=0.6))])
+        assert load_player_feed(8, path, now=NOW)[1]['p_start'] == \
+            pytest.approx(0.3)
+
+
+class TestNewsAvailability:
+    """News-aware inputs already include FPL availability: Ron's own
+    factor is not applied again, except to a plain cameo term."""
+
+    def _xp(self, model, fed, avail):
+        p, eff, fc = _setup(model)
+        p['_avail'] = avail
+        model._feed = {p['id']: fed}
+        try:
+            return model._component_xp(p, eff, fc)
+        finally:
+            model._feed = {}
+
+    def _fed(self, **kw):
+        rec = {'p_start': 0.4, 'p60_if_start': 0.9, 'p_sub_appearance': 0.3,
+               'xg_if_start': 0.3, 'xa_if_start': 0.1}
+        rec.update(kw)
+        return rec
+
+    def test_plain_record_still_takes_ron_availability(self, model):
+        fed = self._fed(news=False)
+        assert self._xp(model, fed, 0.5) == pytest.approx(
+            0.5 * self._xp(model, fed, 1.0))
+
+    def test_marked_news_record_ignores_ron_availability(self, model):
+        fed = self._fed(news=True)
+        assert self._xp(model, fed, 0.25) == pytest.approx(
+            self._xp(model, fed, 1.0))
+
+    def test_unmarked_news_cameo_is_plain_times_availability(self, model):
+        start_only = self._fed(news=True, p_sub_plain=0.0)
+        with_cameo = self._fed(news=True, p_sub_plain=0.2)
+        gap = (self._xp(model, with_cameo, 0.5)
+               - self._xp(model, start_only, 0.5))
+        assert gap == pytest.approx(0.2 * 0.5 * 1.2)
+
+    def test_unmarked_news_cameo_capped_by_start(self, model):
+        capped = self._fed(news=True, p_start=0.9, p_sub_plain=0.5)
+        exact = self._fed(news=True, p_start=0.9, p_sub_plain=0.1)
+        assert self._xp(model, capped, 1.0) == pytest.approx(
+            self._xp(model, exact, 1.0))
+
+    def test_price_fit_excludes_ruled_out_players(self, model):
+        def mk(i, cost, xp, avail):
+            return ({'element_type': 3, 'now_cost': cost, '_avail': avail}, xp)
+        base = [mk(i, 50 + 5 * i, 1.0 + 0.4 * i, 1.0) for i in range(12)]
+        out = [mk(i, 120, 0.04, 0.0) for i in range(5)]
+        assert model._fit_price_curves(base + out)[3] == \
+            model._fit_price_curves(base)[3]

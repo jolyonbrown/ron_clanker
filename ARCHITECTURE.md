@@ -75,7 +75,9 @@ blends up to three members and stores GW-total xP in `player_predictions`
   (start probability, P(60+ | start), sub appearance, xG and xA per start)
   substituted, from `fpl_player_predictions.json` (contract v3,
   `ml/prediction/player_feed.py`). It covers each team's next fixture
-  only, and fails open to the component.
+  only, and fails open to the component. Where plbet's news overlay is
+  on, its availability-aware values are used and Ron's own
+  chance-of-playing factor is not applied a second time.
 - **Blend** — each challenger (ML, plbet) is weighted by inverse-MSE
   against the component over the last 3 GWs where both were scored. It
   gets 0 until 2 such GWs exist, and the challengers together are capped

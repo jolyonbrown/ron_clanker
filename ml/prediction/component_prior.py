@@ -840,11 +840,18 @@ class ComponentColdStart:
 
         # --- blend start and bench-cameo scenarios ---
         p_cameo = pf['p_sub_appearance'] if pf else (1 - p_start) * 0.5
+        avail = p.get('_avail', 1.0)
+        if pf and pf.get('news'):
+            # plbet's news-aware inputs already include FPL availability,
+            # so it is not applied again — except to a plain cameo term
+            # (see player_feed.NEWS_SUB_MODELS)
+            if 'p_sub_plain' in pf:
+                p_cameo = min(pf['p_sub_plain'], 1.0 - p_start) * avail
+            avail = 1.0
         xp = p_start * pts + p_cameo * 1.2
 
         xp *= fc['venue']
 
-        avail = p.get('_avail', 1.0)
         xp *= avail
 
         xp = max(0.0, xp)
@@ -891,7 +898,9 @@ class ComponentColdStart:
     def _fit_price_curves(self, modeled) -> Dict[int, tuple]:
         by_type = defaultdict(list)
         for p, xp in modeled:
-            if xp > 0:
+            # ruled-out players stay out of the fit even when a news-aware
+            # plbet input leaves them a sliver of xP
+            if xp > 0 and p.get('_avail', 1.0) > 0:
                 by_type[p['element_type']].append((p['now_cost'] / 10.0, xp))
         fits = {}
         for et in (1, 2, 3, 4):
