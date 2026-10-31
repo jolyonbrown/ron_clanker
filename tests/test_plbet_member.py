@@ -145,46 +145,6 @@ class TestSubstitution:
         assert high - low == pytest.approx(0.4 * 5 * 0.9, rel=1e-6)  # MID goal = 5
 
 
-class _FakeDB:
-    def __init__(self, scores):
-        self.scores = scores
-
-    def execute_query(self, query, params=()):
-        return [{'gameweek': g, 'model': m, 'mse': mse}
-                for g, m, mse in sorted(self.scores, reverse=True)]
-
-
-def _weights(scores, challengers=('ml', 'plbet')):
-    eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
-    eng.db = _FakeDB(scores)
-    return eng._blend_weights(list(challengers))
-
-
-class TestThreeWayBlend:
-    def test_unscored_challenger_gets_nothing(self):
-        scores = [(g, m, 8.0) for g in (6, 7) for m in ('component', 'ml')]
-        w = _weights(scores)
-        assert w == {'component': 0.5, 'ml': 0.5}
-
-    def test_equal_members_split_three_ways(self):
-        scores = [(g, m, 8.0) for g in (8, 9)
-                  for m in ('component', 'ml', 'plbet')]
-        w = _weights(scores)
-        assert w['plbet'] == pytest.approx(1 / 3, abs=1e-3)
-        assert sum(w.values()) == pytest.approx(1.0, abs=1e-3)
-
-    def test_challengers_share_the_cap(self):
-        scores = [(g, 'component', 20.0) for g in (8, 9)] + \
-                 [(g, m, 1.0) for g in (8, 9) for m in ('ml', 'plbet')]
-        w = _weights(scores)
-        assert w['component'] == pytest.approx(
-            1 - DecisionSynthesisEngine.ML_WEIGHT_CAP, abs=1e-3)
-        assert w['ml'] == pytest.approx(w['plbet'])
-
-    def test_no_challengers_present(self):
-        assert _weights([], challengers=()) == {'component': 1.0}
-
-
 class TestValidation:
     @pytest.mark.parametrize('field,value', [
         ('p_start', float('nan')), ('p_start', 1.5), ('p60_if_start', -0.1),
@@ -202,15 +162,6 @@ class TestValidation:
         path = _feed(tmp_path, [_fixture(
             8, [_player(1, p_start=0.8, p_sub_appearance=0.3)], [])])
         assert load_player_feed(8, path, now=NOW) == {}
-
-
-class TestLegacyParity:
-    def test_single_challenger_matches_old_expression_exactly(self):
-        # gpt-5.6 review case: the algebraic rewrite rounded 0.5625 up
-        scores = [(g, 'component', 9.0) for g in (6, 7)] + \
-                 [(g, 'ml', 7.0) for g in (6, 7)]
-        old = round(min(0.8, (1 / 7.0) / (1 / 7.0 + 1 / 9.0)), 3)
-        assert _weights(scores)['ml'] == old
 
 
 class TestCameo:

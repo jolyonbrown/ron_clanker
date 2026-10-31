@@ -27,6 +27,7 @@ from intelligence.league_intel import LeagueIntelligenceService
 from intelligence.chip_strategy import ChipStrategyAnalyzer
 from intelligence.fixture_optimizer import FixtureOptimizer
 from ml.prediction.model import PlayerPerformancePredictor
+from ml.prediction.model_scoring import decision_universe, load_gameweek
 from ml.prediction.features import FeatureEngineer
 from ml.prediction.news_adjustment import NewsAwarePredictionAdjuster
 from models.price_change import PriceChangePredictor
@@ -302,12 +303,23 @@ class DecisionSynthesisEngine:
         # MAE -20%, top-15 no-shows -48%.
         return self._apply_play_probability(predictions, gameweek)
 
-    # Blend-weight policy: inverse-MSE. Each challenger is compared with
-    # the component over the last ML_BLEND_WINDOW GWs where both were
-    # scored, gets nothing until ML_MIN_SCORED_GWS such GWs exist, and the
-    # challengers together are capped so the component prior always keeps
-    # a voice (bead ptwr item 4: permanent ensemble member + sanity floor).
-    # With one challenger this is exactly (1/mse_m) / (1/mse_m + 1/mse_c).
+    # Blend-weight policy: constrained stacking (ron_clanker-ullt). The
+    # weights minimise the blend's pooled squared error over every player
+    # in the decision universe of the last ML_BLEND_WINDOW scored GWs,
+    # with each challenger >= 0 and the challengers together capped so the
+    # component prior always keeps a voice (bead ptwr item 4: permanent
+    # ensemble member + sanity floor). Inverse-MSE, the previous rule,
+    # assumes the members' errors are independent; ML's and the
+    # component's correlate at 0.92 (GW6-8), so it gave a worse ML member
+    # ~0.48 where the pooled fit gives ~0.3.
+    # A challenger needs ML_MIN_SCORED_GWS GWs scored alongside the
+    # component (scored = a model_scores row AND shadow rows to fit on).
+    # The window is the GWs where every eligible challenger was scored.
+    # Two or more challengers need a full ML_BLEND_WINDOW of shared GWs:
+    # plbet's errors track the component's at r=0.99, so on two GWs a
+    # joint fit is ill-conditioned (GW8 alone: component pushed to the
+    # floor in 89% of player bootstraps). If the window is short, the one
+    # with the least history sits out until it has caught up.
     CHALLENGERS = ('ml', 'plbet')
     ML_BLEND_WINDOW = 3
     ML_MIN_SCORED_GWS = 2
@@ -316,45 +328,118 @@ class DecisionSynthesisEngine:
     def _blend_weights(self, challengers) -> Dict[str, float]:
         """{member: weight} summing to 1; 'component' always present,
         challengers only once they have earned weight."""
+        challengers = list(challengers)
         if not challengers:
             return {'component': 1.0}
         try:
             rows = self.db.execute_query(
-                "SELECT gameweek, model, mse FROM model_scores "
-                "WHERE model IN ({}) ORDER BY gameweek DESC".format(
+                "SELECT gameweek, model FROM model_scores "
+                "WHERE model IN ({})".format(
                     ', '.join('?' * (len(challengers) + 1))),
                 ('component', *challengers))
         except Exception:
             return {'component': 1.0}   # no scoring run yet
-        by_gw: Dict[int, Dict[str, float]] = {}
+        scored: Dict[int, set] = {}
         for r in rows:
-            by_gw.setdefault(r['gameweek'], {})[r['model']] = r['mse']
-        # each challenger's (component MSE, own MSE) over the shared window
-        rel: Dict[str, tuple] = {}
-        for m in challengers:
-            both = [g for g in sorted(by_gw, reverse=True)
-                    if by_gw[g].get('component') and by_gw[g].get(m)]
-            both = both[:self.ML_BLEND_WINDOW]
-            if len(both) < self.ML_MIN_SCORED_GWS:
-                continue
-            mse_c = sum(by_gw[g]['component'] for g in both) / len(both)
-            mse_m = sum(by_gw[g][m] for g in both) / len(both)
-            rel[m] = (mse_c, mse_m)
-        if not rel:
+            scored.setdefault(r['gameweek'], set()).add(r['model'])
+        try:
+            shadowed = {(r['gameweek'], r['model']) for r in
+                        self.db.execute_query(
+                            "SELECT DISTINCT gameweek, model "
+                            "FROM prediction_shadow")}
+        except Exception:
             return {'component': 1.0}
-        if len(rel) == 1:
-            # the original two-member expression, so weights match it exactly
-            (m, (mse_c, mse_m)), = rel.items()
-            w = {m: (1 / mse_m) / (1 / mse_m + 1 / mse_c)}
-        else:
-            ratio = {m: c / x for m, (c, x) in rel.items()}
-            total = 1.0 + sum(ratio.values())
-            w = {m: r / total for m, r in ratio.items()}
-        share = sum(w.values())
-        if share > self.ML_WEIGHT_CAP:
-            w = {m: v * self.ML_WEIGHT_CAP / share for m, v in w.items()}
-        w = {m: round(v, 3) for m, v in w.items()}
+        history = {m: {g for g, ms in scored.items()
+                       if 'component' in ms and m in ms
+                       and (g, 'component') in shadowed
+                       and (g, m) in shadowed}
+                   for m in challengers}
+        active = [m for m in challengers
+                  if len(history[m]) >= self.ML_MIN_SCORED_GWS]
+        window: List[int] = []
+        while active:
+            shared = set.intersection(*(history[m] for m in active))
+            window = sorted(shared, reverse=True)[:self.ML_BLEND_WINDOW]
+            need = (self.ML_MIN_SCORED_GWS if len(active) == 1
+                    else self.ML_BLEND_WINDOW)
+            if len(window) >= need:
+                break
+            # least history sits out; on a tie, the later in CHALLENGERS
+            active.remove(min(reversed(active),
+                              key=lambda m: len(history[m])))
+        if not active:
+            return {'component': 1.0}
+
+        # residual form: actual - component = sum_k w_k (member_k - component)
+        y: List[float] = []
+        X: List[List[float]] = []
+        try:
+            for g in window:
+                by_model, actual = load_gameweek(self.db, g)
+                comp = by_model.get('component', {})
+                for pid in decision_universe(by_model):
+                    c = comp.get(pid, 0.0)
+                    y.append(actual.get(pid, 0) - c)
+                    X.append([by_model.get(m, {}).get(pid, 0.0) - c
+                              for m in active])
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: blend fit failed ({e}); "
+                           "component only")
+            return {'component': 1.0}
+        if not y:
+            return {'component': 1.0}
+        fit = self._stack_weights(y, X, self.ML_WEIGHT_CAP)
+        w = {m: round(v, 3) for m, v in zip(active, fit)}
+        # rounding each weight can carry the total past the cap
+        excess = round(sum(w.values()) - self.ML_WEIGHT_CAP, 3)
+        if excess > 0:
+            top = max(w, key=w.get)
+            w[top] = round(w[top] - excess, 3)
         return {'component': round(1.0 - sum(w.values()), 3), **w}
+
+    @staticmethod
+    def _stack_weights(y: List[float], X: List[List[float]],
+                       cap: float) -> List[float]:
+        """argmin ||y - Xw||^2 subject to w >= 0 and sum(w) <= cap.
+
+        A convex QP whose optimum is the least-squares solution on one
+        face of the feasible region, so with a handful of members every
+        face is tried: each subset of free weights, with the cap either
+        slack or binding. Singular faces (a member identical to the
+        component over the window) are skipped.
+        """
+        import itertools
+        import numpy as np
+        Xa, ya = np.asarray(X, dtype=float), np.asarray(y, dtype=float)
+        k = Xa.shape[1]
+        best, best_sse = np.zeros(k), float(ya @ ya)
+        for size in range(1, k + 1):
+            for subset in itertools.combinations(range(k), size):
+                Xs = Xa[:, subset]
+                A, b = Xs.T @ Xs, Xs.T @ ya
+                candidates = []
+                try:
+                    candidates.append(np.linalg.solve(A, b))
+                except np.linalg.LinAlgError:
+                    pass
+                # cap binding: KKT system with sum(w_S) = cap
+                kkt = np.zeros((size + 1, size + 1))
+                kkt[:size, :size], kkt[:size, size], kkt[size, :size] = A, 1, 1
+                try:
+                    candidates.append(np.linalg.solve(
+                        kkt, np.append(b, cap))[:size])
+                except np.linalg.LinAlgError:
+                    pass
+                for ws in candidates:
+                    if (ws < -1e-12).any() or ws.sum() > cap + 1e-12:
+                        continue
+                    full = np.zeros(k)
+                    full[list(subset)] = np.clip(ws, 0.0, None)
+                    r = ya - Xa @ full
+                    sse = float(r @ r)
+                    if sse < best_sse - 1e-12:
+                        best, best_sse = full, sse
+        return [float(v) for v in best]
 
     def _ml_blend_weight(self) -> float:
         return self._blend_weights(['ml']).get('ml', 0.0)

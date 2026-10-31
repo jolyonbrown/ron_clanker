@@ -78,10 +78,15 @@ blends up to three members and stores GW-total xP in `player_predictions`
   only, and fails open to the component. Where plbet's news overlay is
   on, its availability-aware values are used and Ron's own
   chance-of-playing factor is not applied a second time.
-- **Blend** — each challenger (ML, plbet) is weighted by inverse-MSE
-  against the component over the last 3 GWs where both were scored. It
-  gets 0 until 2 such GWs exist, and the challengers together are capped
-  at 0.8. Every member's predictions and scores stay internal
+- **Blend** — the weights are fitted to minimise the blend's squared
+  error over every decision-pool player (any member's xP >= 2) in the
+  last 3 scored GWs, with each challenger (ML, plbet) >= 0 and the
+  challengers together capped at 0.8. Fitting the pooled errors, rather
+  than weighting by inverse-MSE, accounts for the members' errors being
+  correlated (ML vs component: 0.92 over GW6-8). A challenger gets 0
+  until it has 2 GWs scored alongside the component; when the
+  challengers' scored GWs don't overlap enough, the one with the least
+  history sits out. Every member's predictions and scores stay internal
   (`prediction_shadow`, `model_scores`). Under the plbet FIREWALL, they
   are never shared with plbet before 2027-06-01.
 

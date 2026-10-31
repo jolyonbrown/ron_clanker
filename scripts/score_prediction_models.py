@@ -5,17 +5,13 @@ Score each prediction-ensemble member against actual points (ron_clanker-ptwr).
 The synthesis engine writes every member's decision-time predictions
 (component prior, ML ensemble, and the blend actually deployed) to
 prediction_shadow. After a gameweek completes this script scores them
-and records model_scores rows; the engine's blend weight for each
-challenger (ML, plbet) is inverse-MSE over recent scored GWs
-(agents/synthesis/engine.py _blend_weights), so these rows ARE the
-handover mechanism. plbet-member rows are internal only (FIREWALL,
-docs/INTERFACE_PLBET.md).
+and records model_scores rows; the engine fits its blend weights over
+the GWs these rows mark as scored (agents/synthesis/engine.py
+_blend_weights), so these rows ARE the handover mechanism. plbet-member
+rows are internal only (FIREWALL, docs/INTERFACE_PLBET.md).
 
-Scoring universe: players any member rated at >= DECISION_XP — the pool
-selection decisions are made from. The long tail of fringe players both
-members correctly rate near zero would otherwise dominate MSE and make
-the members look alike. Actual = the player's total points for the GW
-(0 when absent: predicted, produced nothing).
+Scoring universe and actuals: ml/prediction/model_scoring.py, shared
+with the engine's blend weights.
 
 Usage:
   score_prediction_models.py               # every GW with shadow rows and results
@@ -34,8 +30,8 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from data.database import Database  # noqa: E402
-
-DECISION_XP = 2.0
+from ml.prediction.model_scoring import (  # noqa: E402
+    DECISION_XP, decision_universe, load_gameweek)
 
 
 def _rank(values):
@@ -64,24 +60,10 @@ def _spearman(x, y):
 
 
 def score_gameweek(db: Database, gameweek: int) -> list:
-    shadow = db.execute_query(
-        "SELECT player_id, model, xp FROM prediction_shadow WHERE gameweek = ?",
-        (gameweek,))
-    if not shadow:
-        return []
-    actual_rows = db.execute_query(
-        "SELECT player_id, SUM(total_points) AS pts "
-        "FROM player_gameweek_history WHERE gameweek = ? GROUP BY player_id",
-        (gameweek,))
-    if not actual_rows:
-        return []      # GW not collected yet
-    actual = {r['player_id']: r['pts'] or 0 for r in actual_rows}
-
-    by_model = {}
-    for r in shadow:
-        by_model.setdefault(r['model'], {})[r['player_id']] = r['xp']
-    universe = {pid for preds in by_model.values()
-                for pid, xp in preds.items() if xp >= DECISION_XP}
+    by_model, actual = load_gameweek(db, gameweek)
+    if not by_model or not actual:
+        return []      # no shadow rows, or GW not collected yet
+    universe = decision_universe(by_model)
 
     out = []
     for model, preds in sorted(by_model.items()):
