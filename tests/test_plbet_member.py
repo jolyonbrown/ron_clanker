@@ -570,5 +570,28 @@ class TestNofeedMember:
         assert eng._nofeed_member(8) == {1: 2.0}
         assert seen == [{'fixture_feed': False}]
 
+    @pytest.mark.parametrize('step', ['news', 'dgw'])
+    def test_any_failing_step_drops_the_member(self, step):
+        # a partial result would be scored as the ablation, and an
+        # exception would stop the deployed pass
+        class Prior:
+            def predict_gameweek(self, gw, **kw):
+                return {1: 2.0}
+
+        class News:
+            def adjust_predictions(self, preds, gw, apply_fpl_status):
+                if step == 'news':
+                    raise RuntimeError('database is locked')
+                return preds
+
+        def dgw(preds, gw):
+            if step == 'dgw':
+                raise RuntimeError('database is locked')
+            return preds
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng._component_prior, eng.news_adjuster = Prior(), News()
+        eng._apply_dgw_multiplier = dgw
+        assert eng._nofeed_member(8) is None
+
     def test_never_a_blend_challenger(self):
         assert 'nofeed' not in DecisionSynthesisEngine.CHALLENGERS

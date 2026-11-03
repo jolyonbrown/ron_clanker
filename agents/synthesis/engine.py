@@ -216,23 +216,21 @@ class DecisionSynthesisEngine:
 
     def _nofeed_member(self, gameweek: int) -> Optional[Dict[int, float]]:
         """Component prior without plbet's fixture export, GW totals, or
-        None if anything fails (no pts/38 fallback: a fallback would be
-        scored as if it were the ablation)."""
+        None if any step fails: it is a diagnostic, so it must never stop
+        the deployed pass, and a partial result (no news adjustment, or a
+        pts/38 fallback) would be scored as if it were the ablation."""
         try:
             from ml.prediction.component_prior import ComponentColdStart
             if not hasattr(self, '_component_prior'):
                 self._component_prior = ComponentColdStart(self.db)
             predictions = self._component_prior.predict_gameweek(
                 gameweek, fixture_feed=False)
+            predictions = self.news_adjuster.adjust_predictions(
+                predictions, gameweek, apply_fpl_status=False)
+            return self._apply_dgw_multiplier(predictions, gameweek)
         except Exception as e:
             logger.warning(f"DecisionSynthesis: nofeed member failed: {e}")
             return None
-        try:
-            predictions = self.news_adjuster.adjust_predictions(
-                predictions, gameweek, apply_fpl_status=False)
-        except Exception as e:
-            logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
-        return self._apply_dgw_multiplier(predictions, gameweek)
 
     def _plbet_member(self, gameweek: int) -> Optional[Dict[int, float]]:
         """Component prior with plbet's per-player inputs (contract v3,
