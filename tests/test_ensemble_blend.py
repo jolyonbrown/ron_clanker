@@ -268,6 +268,21 @@ class TestUniverse:
             db['actual'][g][999] = 20
         assert _weights(['ml'], **db)['ml'] == 0.0
 
+    @pytest.mark.parametrize('extra, widens', [('nofeed', False),
+                                               ('newmember', True)])
+    def test_diagnostic_member_does_not_widen_the_fit(self, extra, widens):
+        # ml copies the component except on a fringe player only `extra`
+        # rates above DECISION_XP; were he in the fit, ml's closer guess
+        # would earn it weight. A real member widens the universe; the
+        # 'nofeed' diagnostic must not.
+        db = _season([6, 7], ml=lambda a, c, r: c)
+        for g in (6, 7):
+            db['shadow'][g]['component'][999] = 0.5
+            db['shadow'][g]['ml'][999] = 1.9
+            db['shadow'][g][extra] = {999: 9.0}
+            db['actual'][g][999] = 20
+        assert (_weights(['ml'], **db)['ml'] > 0) is widens
+
     def test_missing_prediction_and_actual_count_as_zero(self):
         # ml has no row for player 1 and he scored nothing (no history
         # row): ml's implicit 0 is right, the component's 6.0 is wrong

@@ -78,6 +78,10 @@ blends up to three members and stores GW-total xP in `player_predictions`
   only, and fails open to the component. Where plbet's news overlay is
   on, its availability-aware values are used and Ron's own
   chance-of-playing factor is not applied a second time.
+- **nofeed** (diagnostic, never blended) — the component prior with
+  plbet's match-model export switched off. It is scored with the others
+  so the export's contribution is measured on the decisions as made; it
+  is kept out of the scoring universe, so adding it moves nothing else.
 - **Blend** — the weights are fitted to minimise the blend's squared
   error over every decision-pool player (any member's xP >= 2) in the
   last 3 scored GWs, with each challenger (ML, plbet) >= 0 and the

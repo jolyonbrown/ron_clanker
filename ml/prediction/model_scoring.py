@@ -14,6 +14,10 @@ from typing import Dict, Set, Tuple
 # the members look alike.
 DECISION_XP = 2.0
 
+# Members scored for the record but never blended, and kept out of the
+# universe so adding one cannot move the others' scores or the blend fit.
+DIAGNOSTIC_MEMBERS = ('nofeed',)
+
 
 def load_gameweek(db, gameweek: int) -> Tuple[Dict[str, Dict[int, float]],
                                               Dict[int, float]]:
@@ -36,5 +40,6 @@ def load_gameweek(db, gameweek: int) -> Tuple[Dict[str, Dict[int, float]],
 
 
 def decision_universe(by_model: Dict[str, Dict[int, float]]) -> Set[int]:
-    return {pid for preds in by_model.values()
+    return {pid for model, preds in by_model.items()
+            if model not in DIAGNOSTIC_MEMBERS
             for pid, xp in preds.items() if xp >= DECISION_XP}

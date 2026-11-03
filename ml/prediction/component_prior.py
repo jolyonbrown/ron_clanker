@@ -480,14 +480,17 @@ class ComponentColdStart:
 
     # ------------------------------------------------------------------
     def predict_gameweek(self, gameweek: int,
-                         player_feed: Optional[Dict[int, Dict]] = None
+                         player_feed: Optional[Dict[int, Dict]] = None,
+                         fixture_feed: bool = True
                          ) -> Dict[int, float]:
         """Return {player_id: xP} for every available player.
 
         `player_feed` (ml/prediction/player_feed.py, plbet contract v3)
         substitutes plbet's per-player start, 60-minute, sub-appearance,
         xG and xA inputs where present — the 'plbet' ensemble member.
-        Such a run does not store breakdowns: component_breakdown is the
+        `fixture_feed=False` ignores plbet's match-model export — the
+        'nofeed' shadow member, which measures what that export adds.
+        Neither run stores breakdowns: component_breakdown is the
         component member's calibration record."""
         self._feed = player_feed or {}
         teams = {t['id']: t for t in self.db.execute_query(
@@ -532,7 +535,8 @@ class ComponentColdStart:
 
         # Per-team fixture context (opponent, venue, attack scaling,
         # fixture-adjusted concede rate; plbet blend + team-news bump)
-        fixture_of = self._fixture_context(gameweek, teams, team_att, team_def)
+        fixture_of = self._fixture_context(gameweek, teams, team_att, team_def,
+                                           fixture_feed)
 
         players = self.db.execute_query("""
             SELECT id, code, web_name, element_type, team_id, now_cost,
@@ -605,7 +609,7 @@ class ComponentColdStart:
         for p, xp in modeled:
             predictions[p['id']] = xp
 
-        if not self._feed:
+        if not self._feed and fixture_feed:
             self._store_breakdowns(gameweek, breakdowns)
         self._feed = {}
         logger.info(
@@ -695,10 +699,11 @@ class ComponentColdStart:
                 counts[r['team_id']] += 1
         return {tid: min(1.20, 1.0 + 0.07 * n) for tid, n in counts.items()}
 
-    def _fixture_context(self, gameweek, teams, team_att, team_def) -> Dict[int, Dict]:
+    def _fixture_context(self, gameweek, teams, team_att, team_def,
+                         fixture_feed: bool = True) -> Dict[int, Dict]:
         """Per-team context for the GW: opponent, venue, attack scale,
         fixture-adjusted concede rate (λ), save/bonus scale."""
-        plbet = self._load_plbet_fixtures(teams)
+        plbet = self._load_plbet_fixtures(teams) if fixture_feed else {}
         news_mult = self._defence_news_multiplier()
         ctx: Dict[int, Dict] = {}
         for f in self.db.execute_query(

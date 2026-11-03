@@ -150,8 +150,16 @@ class DecisionSynthesisEngine:
         # A third member (contract v3): the component prior with plbet's
         # per-player start/minutes/goal/assist inputs substituted. Same
         # earn-your-weight rule as ML.
+        # 'nofeed' is a diagnostic, never blended: the component prior
+        # without plbet's match-model export, scored post-GW so the
+        # export's contribution is measured on decisions as they were made
+        # (ron_clanker-p9lg; a retroactive ablation would leak live season
+        # aggregates). FIREWALL: its scores stay internal, like plbet's.
         members: Dict[str, Dict[int, float]] = {}
         members['component'] = self._component_member(gameweek)
+        nofeed = self._nofeed_member(gameweek)
+        if nofeed:
+            members['nofeed'] = nofeed
         ml = self._ml_member(gameweek)
         if ml:
             members['ml'] = ml
@@ -199,6 +207,26 @@ class DecisionSynthesisEngine:
                 f"DecisionSynthesis: component prior failed ({e}) — "
                 f"falling back to pts/38 prior")
             predictions = self._cold_start_predictions(gameweek)
+        try:
+            predictions = self.news_adjuster.adjust_predictions(
+                predictions, gameweek, apply_fpl_status=False)
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: news adjust skipped: {e}")
+        return self._apply_dgw_multiplier(predictions, gameweek)
+
+    def _nofeed_member(self, gameweek: int) -> Optional[Dict[int, float]]:
+        """Component prior without plbet's fixture export, GW totals, or
+        None if anything fails (no pts/38 fallback: a fallback would be
+        scored as if it were the ablation)."""
+        try:
+            from ml.prediction.component_prior import ComponentColdStart
+            if not hasattr(self, '_component_prior'):
+                self._component_prior = ComponentColdStart(self.db)
+            predictions = self._component_prior.predict_gameweek(
+                gameweek, fixture_feed=False)
+        except Exception as e:
+            logger.warning(f"DecisionSynthesis: nofeed member failed: {e}")
+            return None
         try:
             predictions = self.news_adjuster.adjust_predictions(
                 predictions, gameweek, apply_fpl_status=False)

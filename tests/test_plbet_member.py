@@ -503,3 +503,72 @@ class TestNewsAvailability:
     ('n', None, 'OUT'), ('u', None, 'OUT'), ('a', 0, 'OUT'), ('d', None, 'OK')])
 def test_availability_category_matches_plbet_rule(status, chance, cat):
     assert availability_category(status, chance) == cat
+
+
+# --- 'nofeed' diagnostic member (ron_clanker-p9lg) ------------------------
+
+class TestNofeedMember:
+    """The component prior with plbet's match-model export switched off,
+    on the real DB with the breakdown store spied out."""
+
+    @staticmethod
+    def _fake_export(model, gw):
+        # one fixture of the GW with an extreme market view, so a pass
+        # that reads the export visibly differs from one that does not
+        f = model.db.execute_query(
+            "SELECT team_h, team_a FROM fixtures WHERE event = ? LIMIT 1",
+            (gw,))[0]
+        rec = {'eg_home': 4.0, 'eg_away': 0.1, 'mkt_method': 'pinnacle:1x2',
+               'mkt_eg_home': 4.0, 'mkt_eg_away': 0.1}
+        return f, {(f['team_h'], f['team_a']): rec}
+
+    def test_export_ignored_and_nothing_stored(self, model, monkeypatch):
+        calls = []
+        monkeypatch.setattr(model, '_store_breakdowns',
+                            lambda gw, bd: calls.append(gw))
+        gw = model.db.execute_query(
+            "SELECT MAX(event) AS gw FROM fixtures")[0]['gw']
+        f, export = self._fake_export(model, gw)
+        monkeypatch.setattr(model, '_load_plbet_fixtures', lambda t: {})
+        bare = model.predict_gameweek(gw)
+        monkeypatch.setattr(model, '_load_plbet_fixtures', lambda t: export)
+        fed = model.predict_gameweek(gw)
+        calls.clear()
+        nofeed = model.predict_gameweek(gw, fixture_feed=False)
+        assert calls == []              # the diagnostic never calibrates
+        assert nofeed == bare
+        team_of = {r['id']: r['team_id'] for r in model.db.execute_query(
+            "SELECT id, team_id FROM players")}
+        home = [p for p in fed if team_of.get(p) == f['team_h']]
+        assert any(fed[p] != nofeed[p] for p in home)
+        # and the next default pass reads the export again
+        assert model.predict_gameweek(gw) == fed
+
+    def test_member_fails_open(self, monkeypatch):
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+
+        class Boom:
+            def predict_gameweek(self, *a, **k):
+                raise RuntimeError('database is locked')
+        eng._component_prior = Boom()
+        assert eng._nofeed_member(8) is None
+
+    def test_member_switches_the_export_off(self):
+        seen = []
+
+        class Spy:
+            def predict_gameweek(self, gw, **kw):
+                seen.append(kw)
+                return {1: 2.0}
+
+        class NoNews:
+            def adjust_predictions(self, preds, gw, apply_fpl_status):
+                return preds
+        eng = DecisionSynthesisEngine.__new__(DecisionSynthesisEngine)
+        eng._component_prior, eng.news_adjuster = Spy(), NoNews()
+        eng._apply_dgw_multiplier = lambda preds, gw: preds
+        assert eng._nofeed_member(8) == {1: 2.0}
+        assert seen == [{'fixture_feed': False}]
+
+    def test_never_a_blend_challenger(self):
+        assert 'nofeed' not in DecisionSynthesisEngine.CHALLENGERS

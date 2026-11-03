@@ -6,7 +6,8 @@ import sqlite3
 import pytest
 
 from ml.prediction.model_scoring import (
-    DECISION_XP, decision_universe, load_gameweek)
+    DECISION_XP, DIAGNOSTIC_MEMBERS, decision_universe, load_gameweek)
+from scripts.score_prediction_models import score_gameweek
 
 
 class _SQLiteDB:
@@ -62,3 +63,14 @@ def test_universe_threshold_is_inclusive_over_any_member(db):
     # 2 sits exactly on the threshold; 4 is rated only by ml; 3 is below
     # it for every member
     assert decision_universe(by_model) == {1, 2, 4}
+
+
+def test_diagnostic_member_is_scored_but_does_not_widen_the_universe(db):
+    before = {r['model']: r for r in score_gameweek(db, 8)}
+    db.conn.execute("INSERT INTO prediction_shadow VALUES (8, 5, ?, 9.0)",
+                    (DIAGNOSTIC_MEMBERS[0],))
+    after = {r['model']: r for r in score_gameweek(db, 8)}
+    assert set(after) == set(before) | {DIAGNOSTIC_MEMBERS[0]}
+    for model, row in before.items():
+        assert after[model] == row
+    assert after[DIAGNOSTIC_MEMBERS[0]]['n'] == before['component']['n']
