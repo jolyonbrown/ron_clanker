@@ -250,11 +250,46 @@ class TestWindow:
         assert set(_weights(**db)) == {'component', 'ml'}
 
     def test_tie_drops_the_later_challenger(self):
+        # window GW7-9: ml has 7,8 and plbet 8,9, so they tie on two
         db = _season([6, 7, 8, 9], ml=lambda a, c, r: (a + c) / 2,
                      plbet=lambda a, c, r: float(a))
         db['scored'] = {6: {'component', 'ml'}, 7: {'component', 'ml'},
-                        8: {'component', 'plbet'}, 9: {'component', 'plbet'}}
+                        8: {'component', 'ml', 'plbet'},
+                        9: {'component', 'plbet'}}
         assert set(_weights(**db)) == {'component', 'ml'}
+
+    @staticmethod
+    def _outage(through):
+        """ml scored GW6..through; plbet GW8-10, absent GW11-12 (the
+        Understat outage), back from GW13."""
+        gws = list(range(6, through + 1))
+        db = _season(gws, ml=lambda a, c, r:
+                     c + r.gauss(0, 2) + 0.3 * (a - c),
+                     plbet=lambda a, c, r: float(a))
+        db['scored'] = {g: {'component', 'ml'}
+                        | ({'plbet'} if g in (8, 9, 10) or g >= 13
+                           else set()) for g in gws}
+        return db
+
+    def test_returning_challenger_is_not_fitted_on_stale_gws(self):
+        # GW13's deadline: plbet's only scored GWs are 8-10. Fitting on
+        # them would also drag ml's window back from 10-12 to 8-10
+        db = self._outage(12)
+        w = _weights(**db)
+        assert set(w) == {'component', 'ml'}
+        assert w['ml'] == _closed_form(db, (10, 11, 12))
+
+    def test_returning_challenger_reearns_on_fresh_gws(self):
+        # back for GW13-14: two recent GWs, short of a joint window
+        assert set(_weights(**self._outage(14))) == {'component', 'ml'}
+        # GW13-15 scored: a full shared window of fresh GWs
+        assert set(_weights(**self._outage(15))) == {'component', 'ml',
+                                                     'plbet'}
+
+    def test_lone_challenger_that_lapsed_sits_out(self):
+        # only plbet is offered and its last two GWs are outside the window
+        db = self._outage(12)
+        assert _weights(['plbet'], **db) == {'component': 1.0}
 
 
 class TestUniverse:

@@ -339,7 +339,9 @@ class DecisionSynthesisEngine:
     # component's correlate at 0.92 (GW6-8), so it gave a worse ML member
     # ~0.48 where the pooled fit gives ~0.3.
     # A challenger needs ML_MIN_SCORED_GWS GWs scored alongside the
-    # component (scored = a model_scores row AND shadow rows to fit on).
+    # component (scored = a model_scores row AND shadow rows to fit on),
+    # counted only within the latest ML_BLEND_WINDOW GWs the component
+    # was scored in.
     # The window is the GWs where every eligible challenger was scored.
     # Two or more challengers need a full ML_BLEND_WINDOW of shared GWs:
     # plbet's errors track the component's at r=0.99, so on two GWs a
@@ -375,10 +377,17 @@ class DecisionSynthesisEngine:
                             "FROM prediction_shadow")}
         except Exception:
             return {'component': 1.0}
-        history = {m: {g for g, ms in scored.items()
-                       if 'component' in ms and m in ms
-                       and (g, 'component') in shadowed
-                       and (g, m) in shadowed}
+        # only the latest ML_BLEND_WINDOW component-scored GWs count: a
+        # challenger that drops out (plbet's feed during the Nov 2026
+        # Understat outage) re-earns its weight on fresh GWs instead of
+        # coming back fitted on the old ones, which would also push the
+        # other challengers' window back with it
+        recent = set(sorted((g for g, ms in scored.items()
+                             if 'component' in ms
+                             and (g, 'component') in shadowed),
+                            reverse=True)[:self.ML_BLEND_WINDOW])
+        history = {m: {g for g in recent
+                       if m in scored[g] and (g, m) in shadowed}
                    for m in challengers}
         active = [m for m in challengers
                   if len(history[m]) >= self.ML_MIN_SCORED_GWS]

@@ -88,9 +88,12 @@ blends up to three members and stores GW-total xP in `player_predictions`
   challengers together capped at 0.8. Fitting the pooled errors, rather
   than weighting by inverse-MSE, accounts for the members' errors being
   correlated (ML vs component: 0.92 over GW6-8). A challenger gets 0
-  until it has 2 GWs scored alongside the component; when the
-  challengers' scored GWs don't overlap enough, the one with the least
-  history sits out. Every member's predictions and scores stay internal
+  until it has 2 GWs scored alongside the component, and only the
+  latest 3 component-scored GWs count. A challenger that drops out (as
+  plbet's feed did in the November 2026 Understat outage) therefore
+  re-earns its weight on fresh GWs and isn't refitted on stale ones.
+  When the challengers' scored GWs don't overlap enough, the one with
+  the least history sits out. Every member's predictions and scores stay internal
   (`prediction_shadow`, `model_scores`). Under the plbet FIREWALL, they
   are never shared with plbet before 2027-06-01.
 
