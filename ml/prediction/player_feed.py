@@ -35,7 +35,9 @@ first) flags put the player in the same category, else the plain ones.
 
 Fail-open everywhere: a missing, stale, unparseable or wrong-version
 file, or a side that is not 'ok', yields no records and Ron's own
-numbers stand.
+numbers stand. A side the main feed refuses may come from plbet's
+fallback file instead (FALLBACK_FEED, see load_player_feed); a bad
+fallback file only loses those sides.
 """
 
 import json
@@ -47,6 +49,12 @@ from typing import Dict, Optional
 logger = logging.getLogger('ron_clanker.ml.player_feed')
 
 PLAYER_FEED = Path('/home/jolyon/code/plbet/data/export/fpl_player_predictions.json')
+# plbet's stopgap while Understat is down (Nov 2026): the same frozen
+# models over history patched from Bzzoiro. Same schema; a side from it
+# is used only where the main feed's side is not 'ok'.
+FALLBACK_FEED = Path('/home/jolyon/code/plbet/data/export_fallback/'
+                     'fpl_player_predictions_bzzfb.json')
+FALLBACK_FEED_NAME = 'bzz-fallback-v1'
 SCHEMA_VERSION = 1
 # Refreshed every 3h; a day without a write means plbet's timer is down
 # and the expected XIs predate the latest round.
@@ -155,76 +163,191 @@ def _news_run(block, now: datetime) -> tuple:
     return True, isinstance(comp, str) and comp in NEWS_SUB_COMPOSITIONS
 
 
+def _payload(path: Path, now: datetime, label: str) -> Optional[Dict]:
+    """The parsed file if it is schema SCHEMA_VERSION and fresher than
+    MAX_AGE, else None (logged, except a missing file)."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        logger.warning(f"{label} unreadable: {e}")
+        return None
+    try:
+        if data.get('schema_version') != SCHEMA_VERSION:
+            logger.warning(f"{label} schema_version "
+                           f"{data.get('schema_version')} != {SCHEMA_VERSION} — ignored")
+            return None
+        generated = datetime.fromisoformat(
+            data['generated_at'].replace('Z', '+00:00'))
+        if now - generated > MAX_AGE:
+            logger.warning(f"{label} stale (generated {data['generated_at']}) — ignored")
+            return None
+    except Exception as e:
+        logger.warning(f"{label} malformed: {e}")
+        return None
+    return data
+
+
+def _news_flags(data: Dict, now: datetime, label: str) -> tuple:
+    try:
+        return _news_run(data.get('news'), now)
+    except Exception as e:          # bad news block: plain fields only
+        logger.warning(f"{label} news block unusable: {e}")
+        return False, False
+
+
+def _element(v) -> Optional[int]:
+    """An FPL element id, or None: only a real int counts ("1" or 1.2
+    must not land on, or overwrite, player 1)."""
+    return v if isinstance(v, int) and not isinstance(v, bool) else None
+
+
+def _team(v) -> bool:
+    """A usable team name for side matching: a non-empty string."""
+    return isinstance(v, str) and bool(v.strip())
+
+
+def _records(sides: list) -> Dict[int, Dict]:
+    """{fpl_element: record} from [(side, news_run, sub_ok)], earlier
+    sides first. Raises on a malformed side; the caller decides what
+    that loses."""
+    out: Dict[int, Dict] = {}
+    news_out: Dict[int, Dict] = {}
+    relinked = set()                # plain links the news link replaced
+    for side, news_run, sub_ok in sides:
+        news_side = news_run and _is_on(side.get('news'))
+        for pl in side.get('players', []):
+            el = _element(pl.get('fpl_element'))
+            if news_side:
+                hit = _news_validated(pl, sub_ok)
+                if hit:
+                    if hit[0] not in news_out:
+                        news_out[hit[0]] = hit[1]
+                    # the row's plain link is stale whichever listing's
+                    # news record is kept for its news link
+                    if el not in (None, hit[0]):
+                        relinked.add(el)
+            if el is None or el in out:
+                # unlinked; or a DGW's second listing (only the
+                # next fixture is 'ok', so keep the first)
+                continue
+            rec = _validated(pl)
+            if rec is None:
+                continue
+            rec['news'] = False
+            out[el] = rec
+    # a news record supersedes the plain one for the same element;
+    # unflagged, unlinked or invalid news leaves the plain one. A
+    # plain link the fresher news link replaced would feed the same
+    # player twice, so it goes (an element with its own news record
+    # gets it back from the update).
+    for el in relinked:
+        out.pop(el, None)
+    out.update(news_out)
+    return out
+
+
+def _fallback_records(gameweek: int, refused: Dict[tuple, str],
+                      path: Path, now: datetime) -> tuple:
+    """({fpl_element: record}, sides used) from plbet's fallback file
+    for the main feed's refused sides: matched on (fpl_fixture_id,
+    home/away) and team name, and only where the fallback side is 'ok'.
+    ({}, 0) on any problem: the main feed's records stand whatever this
+    file holds."""
+    label = 'fallback player feed'
+    data = _payload(path, now, label)
+    if data is None:
+        return {}, 0
+    try:
+        fb = data.get('fallback')
+        if not isinstance(fb, dict) or fb.get('feed') != FALLBACK_FEED_NAME:
+            logger.warning(f"{label}: no {FALLBACK_FEED_NAME} provenance — ignored")
+            return {}, 0
+        news_run, sub_ok = _news_flags(data, now, label)
+        matched: Dict[tuple, list] = {}
+        for fx in data.get('fixtures', []):
+            if fx.get('gameweek') != gameweek:
+                continue
+            for key, side in (fx.get('sides') or {}).items():
+                k = (_element(fx.get('fpl_fixture_id')), key)
+                # refused holds only real team names, so equality also
+                # rejects a missing or malformed fallback name
+                if (k[0] is not None and k in refused
+                        and side.get('status') == 'ok'
+                        and side.get('team') == refused[k]):
+                    matched.setdefault(k, []).append(side)
+        # a side listed twice is ambiguous (which one is current?): drop it
+        sides = [(v[0], news_run, sub_ok) for v in matched.values()
+                 if len(v) == 1]
+        if len(sides) < len(matched):
+            logger.warning(f"{label}: {len(matched) - len(sides)} "
+                           f"duplicated side(s) ignored")
+        return _records(sides), len(sides)
+    except Exception as e:
+        logger.warning(f"{label} malformed: {e}")
+        return {}, 0
+
+
+_DEFAULT = object()
+
+
 def load_player_feed(gameweek: int, path: Path = PLAYER_FEED,
-                     now: Optional[datetime] = None) -> Dict[int, Dict]:
+                     now: Optional[datetime] = None,
+                     fallback_path=_DEFAULT) -> Dict[int, Dict]:
     """{fpl_element: {p_start, p60_if_start, p_sub_appearance,
     xg_if_start, xa_if_start, news}} for players whose team's next
     fixture is in `gameweek` and whose side is 'ok'. news=True records
     carry plbet's availability-aware values; news=False the plain ones.
-    Empty dict on any problem."""
+    Empty dict on any problem.
+
+    A side the main feed lists but has not 'ok'd is taken from plbet's
+    fallback file (FALLBACK_FEED) when that side is 'ok' there, as plbet
+    asks (docs/INTERFACE_PLBET.md, fallback feed). The fallback is
+    consulted only when the main file itself is usable, is read on its
+    own (a bad fallback loses only its sides), and never replaces a
+    player the main feed has a record for. `fallback_path` defaults to
+    FALLBACK_FEED for the live feed and to none for any other `path`;
+    None switches it off."""
     now = now or datetime.now(timezone.utc)
-    try:
-        data = json.loads(Path(path).read_text())
-    except FileNotFoundError:
-        return {}
-    except Exception as e:
-        logger.warning(f"player feed unreadable: {e}")
+    if fallback_path is _DEFAULT:
+        fallback_path = FALLBACK_FEED if Path(path) == PLAYER_FEED else None
+    data = _payload(path, now, 'player feed')
+    if data is None:
         return {}
     try:
-        if data.get('schema_version') != SCHEMA_VERSION:
-            logger.warning(f"player feed schema_version "
-                           f"{data.get('schema_version')} != {SCHEMA_VERSION} — ignored")
-            return {}
-        generated = datetime.fromisoformat(
-            data['generated_at'].replace('Z', '+00:00'))
-        if now - generated > MAX_AGE:
-            logger.warning(f"player feed stale (generated {data['generated_at']}) — ignored")
-            return {}
-        try:
-            news_run, sub_ok = _news_run(data.get('news'), now)
-        except Exception as e:          # bad news block: plain fields only
-            logger.warning(f"player feed news block unusable: {e}")
-            news_run = sub_ok = False
-        out: Dict[int, Dict] = {}
-        news_out: Dict[int, Dict] = {}
-        relinked = set()                # plain links the news link replaced
+        news_run, sub_ok = _news_flags(data, now, 'player feed')
+        sides = []
+        refused: Dict[tuple, str] = {}
+        ok_keys = set()
         for fx in data.get('fixtures', []):
             if fx.get('gameweek') != gameweek:
                 continue
-            for side in (fx.get('sides') or {}).values():
-                if side.get('status') != 'ok':
-                    continue
-                news_side = news_run and _is_on(side.get('news'))
-                for pl in side.get('players', []):
-                    if news_side:
-                        hit = _news_validated(pl, sub_ok)
-                        if hit and hit[0] not in news_out:
-                            news_out[hit[0]] = hit[1]
-                            if pl.get('fpl_element') not in (None, hit[0]):
-                                relinked.add(pl.get('fpl_element'))
-                    el = pl.get('fpl_element')
-                    if el is None or el in out:
-                        # unlinked; or a DGW's second listing (only the
-                        # next fixture is 'ok', so keep the first)
-                        continue
-                    rec = _validated(pl)
-                    if rec is None:
-                        continue
-                    rec['news'] = False
-                    out[int(el)] = rec
-        # a news record supersedes the plain one for the same element;
-        # unflagged, unlinked or invalid news leaves the plain one. A
-        # plain link the fresher news link replaced would feed the same
-        # player twice, so it goes (an element with its own news record
-        # gets it back from the update).
-        for el in relinked:
-            out.pop(el, None)
-        out.update(news_out)
-        if out:
-            logger.info(f"player feed: {len(out)} players for GW{gameweek} "
-                        f"({len(news_out)} news-aware; "
-                        f"generated {data['generated_at']})")
-        return out
+            fid = _element(fx.get('fpl_fixture_id'))
+            for key, side in (fx.get('sides') or {}).items():
+                if side.get('status') == 'ok':
+                    sides.append((side, news_run, sub_ok))
+                    ok_keys.add((fid, key))
+                elif fid is not None and _team(side.get('team')):
+                    refused[(fid, key)] = side.get('team')
+        # a side the main feed also lists as 'ok' is never filled in
+        for k in ok_keys:
+            refused.pop(k, None)
+        out = _records(sides)
     except Exception as e:
         logger.warning(f"player feed malformed: {e}")
         return {}
+    n_fallback = n_from_fallback = 0
+    if refused and fallback_path is not None:
+        extra, n_fallback = _fallback_records(gameweek, refused,
+                                              fallback_path, now)
+        for el, rec in extra.items():
+            if el not in out:           # the main feed wins any overlap
+                out[el] = rec
+                n_from_fallback += 1
+    if out:
+        logger.info(f"player feed: {len(out)} players for GW{gameweek} "
+                    f"({sum(1 for r in out.values() if r['news'])} news-aware; "
+                    f"{n_from_fallback} from {n_fallback} fallback sides; "
+                    f"generated {data['generated_at']})")
+    return out

@@ -595,3 +595,273 @@ class TestNofeedMember:
 
     def test_never_a_blend_challenger(self):
         assert 'nofeed' not in DecisionSynthesisEngine.CHALLENGERS
+
+
+# --- plbet's Bzzoiro fallback feed (Understat outage, Nov 2026) ---------
+
+import ml.prediction.player_feed as player_feed_mod
+
+
+def _fx(fid, home, away, home_players=(), away_players=(),
+        home_status='ok', away_status='ok', gw=12):
+    return {'gameweek': gw, 'fpl_fixture_id': fid, 'sides': {
+        'home': {'team': home, 'status': home_status,
+                 'players': list(home_players)},
+        'away': {'team': away, 'status': away_status,
+                 'players': list(away_players)}}}
+
+
+def _write(path, fixtures, generated=NOW, version=1, fallback=True,
+           news=None):
+    body = {'schema_version': version, 'generated_at': generated.isoformat(),
+            'fixtures': fixtures}
+    if fallback is True:
+        body['fallback'] = {'feed': 'bzz-fallback-v1', 'source': 'bzzoiro'}
+    elif fallback is not None:
+        body['fallback'] = fallback
+    if news is not None:
+        body['news'] = news
+    path.write_text(json.dumps(body))
+    return path
+
+
+@pytest.fixture
+def feeds(tmp_path):
+    """main feed: fixture 1 Ars (ok, player 1) v Che (refused);
+    fixture 2 Liv v Eve, both refused. The fallback has every side ok
+    with its own values (xg 0.7) and player ids 1-6."""
+    main = _write(tmp_path / 'main.json', [
+        _fx(1, 'Arsenal', 'Chelsea', [_player(1)], [], away_status='refused'),
+        _fx(2, 'Liverpool', 'Everton', home_status='refused',
+            away_status='refused')], fallback=None)
+
+    def fb(**kw):
+        fixtures = kw.pop('fixtures', None) or [
+            _fx(1, 'Arsenal', 'Chelsea', [_player(1, xg_if_start=0.7),
+                                         _player(5, xg_if_start=0.7)],
+                [_player(2, xg_if_start=0.7)]),
+            _fx(2, 'Liverpool', 'Everton', [_player(3, xg_if_start=0.7)],
+                [_player(4, xg_if_start=0.7)])]
+        return _write(tmp_path / 'fb.json', fixtures, **kw)
+    return main, fb
+
+
+class TestFallbackFeed:
+    def test_refused_sides_come_from_the_fallback(self, feeds):
+        main, fb = feeds
+        feed = load_player_feed(12, main, now=NOW, fallback_path=fb())
+        assert set(feed) == {1, 2, 3, 4}
+        assert feed[2]['xg_if_start'] == pytest.approx(0.7)
+
+    def test_main_ok_side_is_never_replaced(self, feeds):
+        # Arsenal is ok in main: its values stand and the fallback's
+        # extra Arsenal player (5) is not added
+        main, fb = feeds
+        feed = load_player_feed(12, main, now=NOW, fallback_path=fb())
+        assert feed[1]['xg_if_start'] == pytest.approx(0.4)
+        assert 5 not in feed
+
+    def test_side_refused_in_both_stays_out(self, feeds):
+        main, fb = feeds
+        path = fb(fixtures=[
+            _fx(1, 'Arsenal', 'Chelsea', [], [_player(2)]),
+            _fx(2, 'Liverpool', 'Everton', [_player(3)], [_player(4)],
+                away_status='refused')])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1, 2, 3}
+
+    @pytest.mark.parametrize('fixture', [
+        _fx(9, 'Liverpool', 'Everton', [_player(3)], [_player(4)]),   # id
+        _fx(2, 'Everton', 'Liverpool', [_player(3)], [_player(4)]),   # teams
+        _fx(2, 'Liverpool', 'Everton', [_player(3)], [_player(4)], gw=13)])
+    def test_side_must_match_fixture_venue_and_team(self, feeds, fixture):
+        main, fb = feeds
+        path = fb(fixtures=[fixture])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1}
+
+    @pytest.mark.parametrize('kw', [
+        {'generated': NOW - timedelta(hours=30)},
+        {'version': 2},
+        {'fallback': None},
+        {'fallback': {'feed': 'something-else'}},
+        {'fallback': 'bzz-fallback-v1'}])
+    def test_unusable_fallback_keeps_the_main_records(self, feeds, kw):
+        main, fb = feeds
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=fb(**kw))) == {1}
+
+    def test_missing_or_garbage_fallback_keeps_the_main_records(
+            self, feeds, tmp_path):
+        main, _ = feeds
+        bad = tmp_path / 'bad.json'
+        bad.write_text('{not json')
+        for path in (tmp_path / 'nope.json', bad):
+            assert set(load_player_feed(12, main, now=NOW,
+                                        fallback_path=path)) == {1}
+
+    def test_malformed_fallback_fixture_keeps_the_main_records(self, feeds):
+        main, fb = feeds
+        path = fb(fixtures=[{'gameweek': 12, 'fpl_fixture_id': 2,
+                             'sides': ['not', 'a', 'dict']}])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1}
+
+    def test_unusable_main_file_is_not_rescued(self, feeds, tmp_path):
+        # the fallback only fills sides a working main feed refused
+        _, fb = feeds
+        stale = _write(tmp_path / 'stale.json', [
+            _fx(1, 'Arsenal', 'Chelsea', [], [], 'refused', 'refused')],
+            generated=NOW - timedelta(hours=30), fallback=None)
+        for main in (stale, tmp_path / 'nope.json'):
+            assert load_player_feed(12, main, now=NOW,
+                                    fallback_path=fb()) == {}
+
+    def test_fallback_news_uses_its_own_news_block(self, feeds, tmp_path):
+        on = {'model': 'xi-start-v2', 'status': 'on', 'reason': None,
+              'composition': 'player-outlook-news-v2',
+              'fpl_fetched_at': (NOW - timedelta(hours=1)).isoformat()}
+        main = _write(tmp_path / 'main_news.json', [
+            _fx(2, 'Liverpool', 'Everton', home_status='refused',
+                away_status='refused')], fallback=None, news=on)
+        fx = _fx(2, 'Liverpool', 'Everton', [_player(3, news=_news(3))],
+                 [_player(4, news=_news(4))])
+        for side in fx['sides'].values():
+            side['news'] = {'status': 'on'}
+        _, fb = feeds
+        # fallback news switched off (news_stale) though main's is on
+        off = dict(on, status='off', reason='news_stale')
+        feed = load_player_feed(12, main, now=NOW,
+                                fallback_path=fb(fixtures=[fx], news=off))
+        assert feed[3]['news'] is False
+        assert feed[3]['p_start'] == pytest.approx(0.9)
+        # and on when the fallback's own block is on
+        feed = load_player_feed(12, main, now=NOW,
+                                fallback_path=fb(fixtures=[fx], news=on))
+        assert feed[3]['news'] is True
+        assert feed[3]['p_start'] == pytest.approx(0.3)
+        assert 'sub_unmarked' not in feed[3]
+
+    def test_live_paths_default_to_the_fallback(self, feeds, monkeypatch):
+        main, fb = feeds
+        monkeypatch.setattr(player_feed_mod, 'PLAYER_FEED', main)
+        monkeypatch.setattr(player_feed_mod, 'FALLBACK_FEED', fb())
+        # the engine's default call resolves to the live main path;
+        # pass the patched one the same way
+        assert set(player_feed_mod.load_player_feed(
+            12, player_feed_mod.PLAYER_FEED, now=NOW)) == {1, 2, 3, 4}
+
+    def test_other_paths_never_read_the_live_fallback(self, feeds,
+                                                      monkeypatch):
+        main, fb = feeds
+        monkeypatch.setattr(player_feed_mod, 'FALLBACK_FEED', fb())
+        assert set(load_player_feed(12, main, now=NOW)) == {1}
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=None)) == {1}
+
+    def test_player_in_both_feeds_keeps_the_main_record(self, feeds):
+        # player 1 is listed by main's ok Arsenal side and, after a
+        # transfer, by the fallback's Chelsea side: main's record wins
+        main, fb = feeds
+        path = fb(fixtures=[_fx(1, 'Arsenal', 'Chelsea', [],
+                                [_player(1, xg_if_start=0.7),
+                                 _player(2, xg_if_start=0.7)])])
+        feed = load_player_feed(12, main, now=NOW, fallback_path=path)
+        assert set(feed) == {1, 2}
+        assert feed[1]['xg_if_start'] == pytest.approx(0.4)
+
+    @pytest.mark.parametrize('bad', [
+        {'players': None}, {'players': ['not a dict']},
+        {'players': [_player(2), 7]}])
+    def test_malformed_matched_fallback_side_keeps_main_records(
+            self, feeds, bad):
+        # the Chelsea side matches and is 'ok' but its players are bad
+        main, fb = feeds
+        fx = _fx(1, 'Arsenal', 'Chelsea', [], [])
+        fx['sides']['away'].update(bad)
+        path = fb(fixtures=[fx])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1}
+
+    @pytest.mark.parametrize('el', ['1', 1.2, True])
+    def test_non_int_fallback_element_cannot_overwrite_main(self, feeds, el):
+        main, fb = feeds
+        path = fb(fixtures=[_fx(1, 'Arsenal', 'Chelsea', [],
+                                [_player(el, xg_if_start=0.7)])])
+        feed = load_player_feed(12, main, now=NOW, fallback_path=path)
+        assert set(feed) == {1}
+        assert feed[1]['xg_if_start'] == pytest.approx(0.4)
+
+    def test_fallback_news_cannot_beat_a_main_record(self, feeds, tmp_path):
+        on = {'model': 'xi-start-v2', 'status': 'on', 'reason': None,
+              'composition': 'player-outlook-news-v2',
+              'fpl_fetched_at': (NOW - timedelta(hours=1)).isoformat()}
+        main, fb = feeds
+        fx = _fx(1, 'Arsenal', 'Chelsea', [],
+                 [_player(1, news=_news(1)),                 # same player
+                  _player(9, news=_news(1, fpl_element=1))])  # relinks to 1
+        fx['sides']['away']['news'] = {'status': 'on'}
+        feed = load_player_feed(12, main, now=NOW,
+                                fallback_path=fb(fixtures=[fx], news=on))
+        assert feed[1]['news'] is False                 # main's plain record
+        assert feed[1]['xg_if_start'] == pytest.approx(0.4)
+
+    def test_duplicate_news_target_drops_the_stale_plain_link(
+            self, feeds, tmp_path):
+        on = {'model': 'xi-start-v2', 'status': 'on', 'reason': None,
+              'composition': 'player-outlook-news-v2',
+              'fpl_fetched_at': (NOW - timedelta(hours=1)).isoformat()}
+        main, fb = feeds
+        fx = _fx(1, 'Arsenal', 'Chelsea', [],
+                 [_player(2, news=_news(2)),
+                  _player(9, news=_news(2, p_start=0.6))])   # 9 -> 2 again
+        fx['sides']['away']['news'] = {'status': 'on'}
+        feed = load_player_feed(12, main, now=NOW,
+                                fallback_path=fb(fixtures=[fx], news=on))
+        assert set(feed) == {1, 2}
+        assert feed[2]['p_start'] == pytest.approx(0.3)     # first listing
+
+    @pytest.mark.parametrize('el', [True, 1.0])
+    def test_bad_plain_link_cannot_unlink_a_valid_player(self, tmp_path, el):
+        # main feed: player 1, then a row whose plain link is True/1.0
+        # and whose news link is 9; neither may pop player 1
+        path = _news_feed(tmp_path, [_player(1), _player(el, news=_news(9))])
+        assert set(load_player_feed(8, path, now=NOW)) == {1, 9}
+
+    def test_bool_fallback_fixture_id_does_not_match(self, feeds):
+        main, fb = feeds
+        path = fb(fixtures=[_fx(True, 'Arsenal', 'Chelsea', [],
+                                [_player(2)])])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1}
+
+    def test_side_listed_ok_and_refused_is_not_filled(self, tmp_path, feeds):
+        # main lists Arsenal-Chelsea twice: away 'ok' once, refused once
+        _, fb = feeds
+        main = _write(tmp_path / 'dup.json', [
+            _fx(1, 'Arsenal', 'Chelsea', [_player(1)], [_player(7)]),
+            _fx(1, 'Arsenal', 'Chelsea', [], [], away_status='refused')],
+            fallback=None)
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=fb())) == {1, 7}
+
+    @pytest.mark.parametrize('main_team,fb_team', [
+        (None, None), (True, 1), ('', ''), ('Chelsea', None)])
+    def test_team_names_must_be_real_strings(self, tmp_path, feeds,
+                                             main_team, fb_team):
+        _, fb = feeds
+        mfx = _fx(1, 'Arsenal', main_team, [_player(1)], [],
+                  away_status='refused')
+        main = _write(tmp_path / 'm.json', [mfx], fallback=None)
+        path = fb(fixtures=[_fx(1, 'Arsenal', fb_team, [], [_player(2)])])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1}
+
+    def test_duplicated_fallback_side_is_dropped(self, feeds):
+        main, fb = feeds
+        path = fb(fixtures=[
+            _fx(1, 'Arsenal', 'Chelsea', [], [_player(2)]),
+            _fx(1, 'Arsenal', 'Chelsea', [], [_player(8)]),     # stale copy
+            _fx(2, 'Liverpool', 'Everton', [_player(3)], [_player(4)])])
+        assert set(load_player_feed(12, main, now=NOW,
+                                    fallback_path=path)) == {1, 3, 4}

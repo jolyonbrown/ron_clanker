@@ -202,6 +202,25 @@ the plain fields apply with Ron's availability, as before. It is scored
 internally like every other member and earns blend weight from those
 scores. Per the FIREWALL, none of those scores appear here.
 
+#### Fallback feed (bzz-fallback-v1, Nov 2026, outside the served contract)
+
+plbet's stopgap for the Understat outage is
+`~/code/plbet/data/export_fallback/fpl_player_predictions_bzzfb.json`. It has
+the same schema, plus a top-level `fallback` object; see plbet's
+docs/INTERFACE_RON.md for the full description. Ron's use:
+- Ron reads the main feed first. A GW side the main feed lists but has not
+  marked 'ok' is taken from the fallback, matched on `fpl_fixture_id`, home
+  or away, and team name, and only if the fallback side is 'ok' and listed
+  once.
+- The fallback is consulted only when the main file itself is usable
+  (schema 1, generated within 24 h). The fallback file must pass the same
+  checks and carry `fallback.feed == "bzz-fallback-v1"`.
+- The fallback's news flags come from its own payload `news` block.
+- Any problem with the fallback file loses only the fallback sides.
+- Records feed the same `plbet` member; Ron logs how many sides came from
+  the fallback.
+- Once the main feed's sides are 'ok' again, the fallback is no longer read.
+
 ### Ron → plbet: player availability (team news)
 
 plbet reads `~/ron_clanker/data/ron_clanker.db` STRICTLY READ-ONLY
