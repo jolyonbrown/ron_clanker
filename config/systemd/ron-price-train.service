@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=ron-alert@%n.service
 Description=Ron Clanker - Weekly price model retrain
 After=network-online.target
 

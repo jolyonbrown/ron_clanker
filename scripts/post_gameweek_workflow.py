@@ -520,6 +520,10 @@ Examples:
     # Return non-zero if any critical steps failed
     if results['fpl_data_refresh'] is False or results['post_gw_collection'] is False:
         return 1
+    # the GW's result to ntfy (never raises; the failure path above is
+    # covered by the unit's OnFailure alert)
+    from notifications.updates import send_result_update
+    send_result_update(gameweek)
     return 0
 
 

@@ -22,11 +22,22 @@ formatting; removed.)
 
 import logging
 import os
+import re
 from typing import Optional
 
 import requests
 
+from notifications import ntfy
+
 logger = logging.getLogger('ron_clanker.slack')
+
+# ops text that means something went wrong (pipeline ALERT/FATAL/WARNING
+# lines, "... failed: ...") -> a high-priority push
+SLACK_HARD_TIMEOUT = 20
+
+_ALERT_WORDS = re.compile(
+    r'\b(alert|fatal|fail\w*|error\w*|mismatch\w*|warning|crash\w*'
+    r'|exception\w*|timed?[ -]?out\w*|traceback|unable|could not)\b', re.I)
 
 
 class SlackNotifier:
@@ -48,16 +59,23 @@ class SlackNotifier:
     # ------------------------------------------------------------------
 
     def _post(self, url: str, text: str) -> bool:
-        try:
-            response = requests.post(url, json={'text': text}, timeout=15)
-            if response.status_code == 200:
-                return True
-            logger.error("Slack post failed: HTTP %s %s",
-                         response.status_code, response.text[:200])
-            return False
-        except Exception as e:
-            logger.error("Slack post failed: %s", e)
-            return False
+        def post():
+            try:
+                response = requests.post(url, json={'text': text}, timeout=15)
+                if response.status_code == 200:
+                    return True
+                logger.error("Slack post failed: HTTP %s %s",
+                             response.status_code, response.text[:200])
+                return False
+            except Exception as e:
+                logger.error("Slack post failed: %s", type(e).__name__)
+                return False
+        # hard wall-clock cap (requests can hang in DNS): a stuck webhook
+        # must not keep a failing job from exiting (ntfy.bounded)
+        ok = ntfy.bounded(post, SLACK_HARD_TIMEOUT)
+        if ok is None:
+            logger.error("Slack post gave up after %ss", SLACK_HARD_TIMEOUT)
+        return bool(ok)
 
     # ------------------------------------------------------------------
 
@@ -81,8 +99,17 @@ class SlackNotifier:
 
     def send_ops(self, text: str, context: Optional[str] = None) -> bool:
         """Technical/ops message -> private #ron-ops. NEVER the main
-        channel: without an ops webhook this logs and returns False."""
+        channel: without an ops webhook this logs and returns False.
+
+        Every ops message is also pushed to ntfy (notifications/ntfy.py),
+        which isn't affected by RON_CHANNEL_MUTED. Failures go at high
+        priority; routine reports (scout, prices) at low."""
         body = f"[{context}] {text}" if context else text
+        alert = bool(_ALERT_WORDS.search(body))
+        ntfy.send(body,
+                  title='Ron ALERT' if alert else f"Ron: {context or 'ops'}",
+                  priority='high' if alert else 'low',
+                  tags='warning' if alert else 'soccer')
         if not self.ops_webhook_url:
             logger.warning("[ops] %s", body)
             return False

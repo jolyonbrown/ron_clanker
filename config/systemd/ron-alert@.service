@@ -1,0 +1,8 @@
+[Unit]
+Description=Ron Clanker - ntfy alert that %i failed
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/jolyon/ron_clanker
+Environment=HOME=/home/jolyon
+ExecStart=/home/jolyon/ron_clanker/venv/bin/python -m notifications.ntfy --title "Ron FAILURE" --priority high --tags warning "systemd unit %i FAILED - check: journalctl --user -u %i"

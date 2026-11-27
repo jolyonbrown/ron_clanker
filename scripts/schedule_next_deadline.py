@@ -179,6 +179,9 @@ def schedule_with_systemd(run_time_utc: datetime, gameweek: int) -> bool:
         # 10x the default CPU share: other projects' batch jobs (777
         # parallel pytest runs on 31 Oct) slowed GW9 from 8 to 55 minutes.
         '--property=CPUWeight=1000',
+        # a failed run (e.g. the GW12 login break, 27 Nov) pushes a
+        # high-priority ntfy alert (config/systemd/ron-alert@.service)
+        f'--property=OnFailure=ron-alert@{unit_name}.service.service',
         '/bin/bash', '-c',
         (
             f'cd {project_root} && '
@@ -334,6 +337,8 @@ def schedule_deadline(hours_before: float = 6.0, check_only: bool = False) -> in
                     '--unit', unit_name,
                     '--description',
                     f'Ron Clanker autonomous pipeline GW{gw} (immediate)',
+                    '--property=CPUWeight=1000',
+                    f'--property=OnFailure=ron-alert@{unit_name}.service.service',
                     '/bin/bash', '-c',
                     (
                         f'cd {project_root} && '

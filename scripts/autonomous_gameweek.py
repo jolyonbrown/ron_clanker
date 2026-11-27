@@ -151,9 +151,9 @@ def send_slack_notification(message: str, gameweek: int = 0):
         return
     try:
         from notifications.slack import SlackNotifier
-        notifier = SlackNotifier()
-        if notifier.enabled:
-            notifier.send_ops(f"[Ron Autonomous GW{gameweek}] {message}")
+        # no main-webhook gate: ops (Slack ops route + ntfy) must not
+        # depend on the league channel being configured
+        SlackNotifier().send_ops(f"[Ron Autonomous GW{gameweek}] {message}")
     except Exception as e:
         logger.warning(f"Could not send Slack notification: {e}")
 
@@ -302,6 +302,7 @@ async def run_pipeline(args):
     print("STEP 4: VERIFY SUBMISSION")
     print("-" * 70)
 
+    verified_update = False
     if args.dry_run:
         print("Skipped (dry run)")
     else:
@@ -311,6 +312,7 @@ async def run_pipeline(args):
         if verification['verified']:
             print("VERIFIED: FPL team matches draft")
             logger.info("Step 4 complete: submission verified")
+            verified_update = True
         else:
             logger.warning(f"Verification MISMATCH: {verification}")
             print(f"WARNING: Verification mismatch - {verification}")
@@ -369,6 +371,10 @@ async def run_pipeline(args):
             }, indent=2))
         except Exception as e:
             logger.warning(f"Could not write completion marker: {e}")
+    # last, after the marker: a slow FPL API or ntfy can't hold up the run
+    if verified_update and _SLACK_ENABLED:
+        from notifications.updates import send_submission_update
+        send_submission_update(gameweek, client)        # never raises
     return 0
 
 

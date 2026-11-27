@@ -1,4 +1,5 @@
 [Unit]
+OnFailure=ron-alert@%n.service
 Description=Ron Clanker - Nightly price change predictions
 After=network-online.target ron-price-snapshot.service
 Wants=network-online.target

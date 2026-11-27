@@ -34,9 +34,9 @@ Install/refresh the units: `scripts/setup_systemd_timers.sh`
    `logs/autonomous_gw{N}_*.log` ends with "VERIFIED".
 3. After the GW: `logs/cron_post_gw.log` shows the workflow summary,
    `model_scores` / `component_calibration` have rows for the GW.
-4. Outputs, not just exit codes: Slack is muted, so failures only reach
-   the logs. A job can exit 0 and produce nothing (the scout and the
-   price predictor did, for a whole season). Check freshness:
+4. Outputs, not just exit codes. Slack is muted, but failures now push
+   to ntfy (see below). A job can still exit 0 and produce nothing (the
+   scout and the price predictor did, for a whole season). Check freshness:
    `players.updated_at`, `player_transfer_snapshots` max date,
    `player_gameweek_history` max GW.
 
@@ -76,6 +76,11 @@ suite, the rehearsal test, and a `--dry-run`.
 (200 = up; 5xx/403 = their sign-in is down — the deadline check re-fires
 the pipeline every 2h, so it retries on its own). A site redesign
 breaking the selectors shows as a timeout while that URL returns 200.
+List the sign-in form's buttons (headless, no credentials) before
+editing selectors. On 27 Nov 2026 a hidden `#recaptchaButton` took
+`button[type=submit]`, and the visible `#btnSignIn` has no type
+attribute. Run the real pipeline as soon as it's fixed (see Routine
+commands).
 
 **Submission partly failed.** Transfers and picks are separate POSTs.
 Check `FPLSubmissionClient().get_my_team()` (15 picks, no duplicates,
@@ -112,8 +117,32 @@ After downtime: sweep job outputs (above) and grep the latest
 
 `.env` (not in git): FPL credentials, `FPL_TEAM_ID`, `FPL_LEAGUE_ID`,
 Slack webhooks, `RON_CHANNEL_MUTED=true` (silences Ron's Slack posts —
-remove the line to unmute). `config/component_corrections.json`
+remove the line to unmute), `RON_ALERT_URL` (ntfy topic, see above). `config/component_corrections.json`
 overrides component-prior correction factors.
+
+## Alerts and updates (ntfy)
+
+Ron pushes to his own ntfy.sh topic. `RON_ALERT_URL` in `.env` holds the
+full topic URL; the topic is the only secret, so never log, print or
+commit it. Subscribe to it in the ntfy app.
+- **Failures (high):** any ops message that reads as a failure (ALERT,
+  FAILED, crashed, timed out...), plus `ron-alert@<unit>`, which fires
+  whenever any `ron-*` unit fails, including the transient GW pipeline
+  units.
+- **Updates (default):** "GWn team submitted" after a verified
+  submission, and "GWn result" after the post-GW workflow.
+- **Routine (low):** daily scout and price reports.
+
+Every push runs with a hard time limit and never fails the job it
+reports on (`notifications/ntfy.py`). Tests can't send real pushes, because
+`tests/conftest.py` blanks the URL. Unit files live in
+`config/systemd/`; copy them to `~/.config/systemd/user/` and run
+`systemctl --user daemon-reload` after changing them.
+```bash
+venv/bin/python -m notifications.ntfy "test from Ron"          # a push
+systemd-run --user --unit ron-alert-selftest \
+  -p OnFailure=ron-alert@ron-alert-selftest.service.service /bin/false
+```
 
 ## Manual intelligence (Claude Code)
 
