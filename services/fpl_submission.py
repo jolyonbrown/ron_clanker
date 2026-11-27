@@ -256,8 +256,16 @@ class FPLSubmissionClient:
                 # header carries a "Sign In"/"Join myPL" tab toggle that
                 # also matches by text, and clicking it is a no-op
                 # (cost us the first GW1 login attempts, Aug 2026).
+                # Since 27 Nov 2026 the form also holds a HIDDEN
+                # reCAPTCHA submit (#recaptchaButton), and the visible
+                # "Sign In" (#btnSignIn) has no type attribute, so
+                # 'button[type="submit"]' found only the hidden one and
+                # every GW12 login timed out on it. Click the visible
+                # button; exact text, because "Sign in with Google" etc.
+                # are also submit buttons in the same form.
                 form_submit = page.locator(
-                    'form:has(#password) button[type="submit"]')
+                    'form:has(#password) #btnSignIn:visible, '
+                    'form:has(#password) button:visible:text-is("Sign In")')
                 if form_submit.count():
                     form_submit.first.click()
                 else:
