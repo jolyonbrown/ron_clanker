@@ -7,8 +7,13 @@ Authenticates with the FPL website and submits team changes:
 - Bench order (positions 12-15)
 - Chip activation (wildcard, freehit, bboost, 3xc)
 
-Authentication uses Playwright to drive headless Chromium through the
-PingOne DaVinci OIDC flow, then extracts the access token for API calls.
+Authentication, cheapest first (login()):
+1. the cached access token in data/.browser_state/session.json (1h life);
+2. the OIDC refresh_token grant: a plain POST to the token endpoint, no
+   browser and no reCAPTCHA (refresh tokens live 180 days and rotate);
+3. a full headless-Chromium login through the PingOne sign-in form, which
+   carries reCAPTCHA Enterprise since 27 Nov 2026 and can fail on a low
+   bot score with no code at fault. Saves a fresh refresh token.
 
 Safety features:
 - Dry-run mode (log what WOULD happen, don't submit)
@@ -17,10 +22,13 @@ Safety features:
 - Slack notification on success/failure
 """
 
+import errno
+import fcntl
 import json
 import logging
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -41,6 +49,15 @@ FPL_REFERER = "https://fantasy.premierleague.com/"
 CHROMIUM_PATH = "/usr/bin/chromium"
 # Persistent browser state so we don't re-login every time
 BROWSER_STATE_DIR = project_root / 'data' / '.browser_state'
+
+# PingOne OIDC client used by fantasy.premierleague.com (public client, no
+# secret; the id is in the site's own authorize URL).
+OIDC_CLIENT_ID = 'bfcbaf69-aade-4c1b-8f00-c1cb8a193030'
+OIDC_TOKEN_URL = 'https://account.premierleague.com/as/token'
+OIDC_STORAGE_KEY = (
+    'oidc.user:https://account.premierleague.com/as:' + OIDC_CLIENT_ID)
+# Long enough for a full browser login by another process to finish.
+STATE_LOCK_TIMEOUT = 300
 
 # Chip name mapping: internal name -> FPL API chip value
 CHIP_API_MAP = {
@@ -88,6 +105,12 @@ class FPLSubmissionClient:
         self.dry_run = dry_run
         self.team_id = None
         self.access_token = None
+        # How the last login() succeeded: 'cached', 'refresh', 'browser',
+        # or 'browser-unsaved' (lock held elsewhere: session not saved).
+        self.login_method: Optional[str] = None
+        # True when a login worked but its new tokens could not be saved
+        # (a rotated refresh token lost: the next run needs the form).
+        self.state_save_failed = False
 
         config = load_config()
         self.team_id = config.get('team_id')
@@ -119,73 +142,190 @@ class FPLSubmissionClient:
         Returns:
             True if login successful
         """
-        if not self.email or not self.password:
-            logger.error("FPL credentials not configured. Set FPL_USER_NAME and FPL_PASSWORD in .env")
-            return False
-
         if not self.team_id:
             logger.error("FPL team ID not configured. Set FPL_TEAM_ID in .env")
             return False
 
-        logger.info(f"Logging in to FPL as {self.email}...")
+        logger.info("Logging in to FPL...")
 
-        # Try to reuse existing browser state first
-        if self._try_restore_session():
-            return True
-
-        # Full login via headless browser
-        return self._login_via_browser()
-
-    def _try_restore_session(self) -> bool:
-        """Try to restore a previous session from saved browser state."""
-        state_file = BROWSER_STATE_DIR / 'session.json'
-        if not state_file.exists():
+        # One process at a time: refresh tokens rotate, so two processes
+        # refreshing from the same saved token would race, and the loser
+        # (or PingOne's reuse detection) could invalidate the chain.
+        with self._state_lock() as locked:
+            if self._try_restore_session():
+                self.login_method = 'cached'
+                return True
+            # Without the lock another process owns session.json: never
+            # spend the refresh token or rewrite the file from a stale
+            # snapshot. A browser login is still safe if it saves nothing.
+            if locked and self._try_refresh_token():
+                self.login_method = 'refresh'
+                return True
+            if not self.email or not self.password:
+                logger.error("FPL credentials not configured (FPL_USER_NAME / "
+                             "FPL_PASSWORD in .env) and no usable saved session")
+                return False
+            # Full login via headless browser (the reCAPTCHA form)
+            if self._login_via_browser(save=locked):
+                self.login_method = 'browser' if locked else 'browser-unsaved'
+                return True
             return False
 
+    @contextmanager
+    def _state_lock(self):
+        """Exclusive lock on the saved session; yields whether it is held.
+        Never blocks a deadline: after STATE_LOCK_TIMEOUT it yields False
+        and the caller must not mutate the saved state."""
+        fh = None
+        try:
+            BROWSER_STATE_DIR.mkdir(parents=True, exist_ok=True)
+            fh = open(BROWSER_STATE_DIR / '.session.lock', 'a')
+            deadline = time.monotonic() + STATE_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() > deadline:
+                        logger.warning("Session lock busy; logging in without it")
+                        fh.close()
+                        fh = None
+                        break
+                    time.sleep(1)
+        except OSError as e:
+            logger.warning(f"Session lock unavailable ({type(e).__name__}); continuing")
+            fh = None
+        try:
+            yield fh is not None
+        finally:
+            if fh is not None:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_UN)
+                finally:
+                    fh.close()
+
+    def _load_state(self) -> Dict[str, Any]:
+        state_file = BROWSER_STATE_DIR / 'session.json'
         try:
             state = json.loads(state_file.read_text())
-            cookies = state.get('cookies', [])
-            token = state.get('access_token')
+            return state if isinstance(state, dict) else {}
+        except (OSError, ValueError):
+            return {}
 
-            if not token:
-                return False
-
-            # Set cookies on our requests session
-            for cookie in cookies:
+    def _apply_cookies(self, cookies) -> None:
+        for cookie in cookies or []:
+            try:
                 self.session.cookies.set(
                     cookie['name'], cookie['value'],
                     domain=cookie.get('domain', '.premierleague.com'),
                     path=cookie.get('path', '/'),
                 )
-            self.access_token = token
+            except (KeyError, TypeError):
+                continue
 
-            # Test if the session is still valid
+    def _session_valid(self) -> bool:
+        """/me/ with the current token returns the account object.
+
+        Do NOT require player.entry: on a fresh season entry is None until
+        the initial squad is created, and rejecting the session there would
+        force a pointless browser re-login."""
+        try:
             resp = self.session.get(
                 f"{FPL_BASE_URL}/me/",
                 headers=self._authed_headers(),
                 timeout=10,
             )
-
-            if resp.status_code == 200:
-                data = resp.json()
-                # A valid session proves itself by returning the account
-                # (player) object. Do NOT require player.entry: on a
-                # fresh season entry is None until the initial squad is
-                # created, and rejecting the session here would force a
-                # pointless browser re-login.
-                if data.get('player', {}).get('id') or data.get('player', {}).get('entry'):
-                    logger.info("Restored existing FPL session")
-                    self.authenticated = True
-                    return True
-
-            logger.info("Saved session expired, doing full login")
-            return False
-
+            if resp.status_code != 200:
+                return False
+            player = (resp.json() or {}).get('player') or {}
+            return bool(player.get('id') or player.get('entry'))
         except Exception as e:
-            logger.debug(f"Could not restore session: {e}")
+            logger.debug(f"Session check failed: {type(e).__name__}")
             return False
 
-    def _login_via_browser(self) -> bool:
+    def _try_restore_session(self) -> bool:
+        """Try to restore a previous session from saved browser state."""
+        state = self._load_state()
+        token = state.get('access_token')
+        if not token:
+            return False
+        self._apply_cookies(state.get('cookies'))
+        self.access_token = token
+        if self._session_valid():
+            logger.info("Restored existing FPL session")
+            self.authenticated = True
+            return True
+        logger.info("Saved access token expired")
+        self.access_token = None
+        return False
+
+    def _try_refresh_token(self) -> bool:
+        """Swap the saved refresh token for a new access token: one POST to
+        the OIDC token endpoint, no browser, no reCAPTCHA. Logs status and
+        OAuth error codes only, never token values."""
+        state = self._load_state()
+        refresh_token = state.get('refresh_token')
+        if not refresh_token or not isinstance(refresh_token, str):
+            return False
+        try:
+            resp = requests.post(
+                OIDC_TOKEN_URL,
+                data={
+                    'grant_type': 'refresh_token',
+                    'refresh_token': refresh_token,
+                    'client_id': OIDC_CLIENT_ID,
+                },
+                headers={
+                    'User-Agent': self.session.headers.get('User-Agent', ''),
+                    'Origin': 'https://fantasy.premierleague.com',
+                    'Accept': 'application/json',
+                },
+                timeout=20,
+            )
+        except requests.RequestException as e:
+            # Network trouble: keep the refresh token for the next try.
+            logger.warning(f"Token refresh request failed: {type(e).__name__}")
+            return False
+
+        try:
+            body = resp.json()
+        except ValueError:
+            body = {}
+        if not isinstance(body, dict):
+            body = {}
+        token = body.get('access_token')
+        if resp.status_code != 200 or not isinstance(token, str) or not token:
+            code = body.get('error', '?')
+            logger.warning(f"Token refresh rejected: HTTP {resp.status_code} {code}")
+            if code == 'invalid_grant':
+                # Revoked or expired: drop it so we don't retry it forever.
+                state.pop('refresh_token', None)
+                self._write_state_safely(state)
+            return False
+
+        # Persist the rotated refresh token BEFORE anything else: once
+        # PingOne has rotated it, the old one is spent.
+        new_refresh = body.get('refresh_token')
+        state['access_token'] = token
+        if isinstance(new_refresh, str) and new_refresh:
+            state['refresh_token'] = new_refresh
+        expires_in = body.get('expires_in')
+        if isinstance(expires_in, (int, float)):
+            state['expires_at'] = int(time.time() + expires_in)
+        state['refreshed_at'] = time.time()
+        self._write_state_safely(state)
+
+        self._apply_cookies(state.get('cookies'))
+        self.access_token = token
+        if self._session_valid():
+            logger.info("FPL session renewed with refresh token (no browser)")
+            self.authenticated = True
+            return True
+        logger.warning("Refreshed token was not accepted by FPL /me/")
+        self.access_token = None
+        return False
+
+    def _login_via_browser(self, save: bool = True) -> bool:
         """
         Full login via headless Chromium + Playwright.
 
@@ -205,10 +345,6 @@ class FPLSubmissionClient:
             return False
 
         BROWSER_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        OIDC_STORAGE_KEY = (
-            'oidc.user:https://account.premierleague.com/as:'
-            'bfcbaf69-aade-4c1b-8f00-c1cb8a193030'
-        )
 
         try:
             with sync_playwright() as p:
@@ -333,11 +469,15 @@ class FPLSubmissionClient:
                 )
 
                 token = None
+                refresh_token = None
+                expires_at = None
                 if oidc_data:
                     try:
                         parsed = json.loads(oidc_data)
                         token = parsed.get('access_token')
-                    except (json.JSONDecodeError, TypeError):
+                        refresh_token = parsed.get('refresh_token')
+                        expires_at = parsed.get('expires_at')
+                    except (json.JSONDecodeError, TypeError, AttributeError):
                         pass
 
                 # Extract cookies
@@ -358,7 +498,10 @@ class FPLSubmissionClient:
                     )
 
                 self.authenticated = True
-                self._save_session(cookies, token)
+                if save:
+                    self._save_session(cookies, token, refresh_token, expires_at)
+                else:
+                    logger.warning("Session lock not held: new FPL session not saved")
                 logger.info("FPL login successful via headless browser")
                 return True
 
@@ -368,7 +511,9 @@ class FPLSubmissionClient:
             logger.debug(traceback.format_exc())
             return False
 
-    def _save_session(self, cookies: list, token: Optional[str]):
+    def _save_session(self, cookies: list, token: Optional[str],
+                      refresh_token: Optional[str] = None,
+                      expires_at: Optional[int] = None):
         """Persist session state for reuse."""
         state = {
             'cookies': [
@@ -383,9 +528,55 @@ class FPLSubmissionClient:
             'access_token': token,
             'saved_at': time.time(),
         }
-        state_file = BROWSER_STATE_DIR / 'session.json'
-        state_file.write_text(json.dumps(state))
+        if isinstance(refresh_token, str) and refresh_token:
+            state['refresh_token'] = refresh_token
+        if isinstance(expires_at, (int, float)):
+            state['expires_at'] = int(expires_at)
+        self._write_state_safely(state)
         logger.debug("Session state saved")
+
+    def _write_state_safely(self, state: Dict[str, Any]) -> bool:
+        """A failed save must not fail a login that already worked."""
+        for attempt in (1, 2):
+            try:
+                self._write_state(state)
+                return True
+            except Exception as e:
+                logger.error(f"Could not save FPL session state "
+                             f"(attempt {attempt}): {type(e).__name__}")
+        self.state_save_failed = True
+        return False
+
+    def _write_state(self, state: Dict[str, Any]) -> None:
+        """Atomic, owner-only write of session.json (it holds tokens): a
+        crash mid-write must not lose a rotated refresh token."""
+        BROWSER_STATE_DIR.mkdir(parents=True, exist_ok=True)
+        state_file = BROWSER_STATE_DIR / 'session.json'
+        tmp = state_file.with_name(f'.session.{os.getpid()}.tmp')
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, 'w') as fh:
+                fh.write(json.dumps(state))
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, state_file)
+            try:   # make the rename itself durable
+                dfd = os.open(BROWSER_STATE_DIR, os.O_RDONLY)
+                try:
+                    os.fsync(dfd)
+                finally:
+                    os.close(dfd)
+            except OSError as e:
+                # Some filesystems can't fsync a directory; anything else
+                # is a real I/O error and must fail the save.
+                if e.errno not in (errno.EINVAL, errno.ENOTSUP, errno.EBADF):
+                    raise
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
 
     def _authed_headers(self) -> Dict[str, str]:
         """Get headers required for authenticated requests."""

@@ -1,0 +1,17 @@
+[Unit]
+OnFailure=ron-alert@%n.service
+Description=Ron Clanker - Daily FPL login check and session keep-alive
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/jolyon/ron_clanker
+ExecStart=/home/jolyon/ron_clanker/venv/bin/python scripts/fpl_session_keepalive.py
+StandardOutput=append:/home/jolyon/ron_clanker/logs/session_keepalive.log
+StandardError=append:/home/jolyon/ron_clanker/logs/session_keepalive.log
+TimeoutStartSec=600
+# Exit 2 = handled failure the script has already alerted on (specific
+# message); treating it as success stops OnFailure pushing a duplicate.
+SuccessExitStatus=2
+Environment=HOME=/home/jolyon

@@ -50,6 +50,7 @@ TIMERS=(
     "ron-price-snapshot"
     "ron-price-predict"
     "ron-price-train"
+    "ron-session-keepalive"
 )
 
 for timer in "${TIMERS[@]}"; do

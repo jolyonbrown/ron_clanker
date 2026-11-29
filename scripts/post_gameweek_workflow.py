@@ -222,6 +222,11 @@ Examples:
         print("❌ FPL data refresh failed")
         print(output[-500:] if len(output) > 500 else output)
 
+    # A failed refresh leaves gameweeks.finished stale, so "nothing to do"
+    # or "already processed" below may be wrong: exit non-zero (OnFailure
+    # alert) rather than report success.
+    refresh_failed = results['fpl_data_refresh'] is False
+
     # Determine which gameweek to process
     if args.gw:
         gameweek = args.gw
@@ -231,14 +236,14 @@ Examples:
         if not gameweek:
             print("\n✅ No completed gameweek needs processing")
             print("   Use --gw N to specify a gameweek, or --force to process current")
-            return 0
+            return 1 if refresh_failed else 0
         print(f"\n📋 Auto-detected completed gameweek: GW{gameweek}")
 
     # Check if already processed (unless force)
     if not args.force and check_already_processed(db, gameweek):
         print(f"\n✅ GW{gameweek} already processed (found existing data)")
         print("   Use --force to reprocess")
-        return 0
+        return 1 if refresh_failed else 0
 
     print(f"\n🔄 Starting post-GW{gameweek} workflow...")
 

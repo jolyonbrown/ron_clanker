@@ -12,6 +12,7 @@ All commands run from the repo root with `venv/bin/python`.
 | `ron-post-gameweek` | 08:00, 20:00 | `post_gameweek_workflow.py` (acts once the GW is finished) |
 | `ron-data-collection` | 02:30 | `collect_fpl_data.py` |
 | `ron-daily-scout` | 03:00 | `daily_scout.py` (news gathering; output not yet persisted) |
+| `ron-session-keepalive` | 09:15 | `fpl_session_keepalive.py` (FPL login check; ntfy alert if it fails) |
 | `ron-price-snapshot` | 22:30 | `collect_price_snapshots.py` (+ price-change detection) |
 | `ron-price-predict` | 23:00 | `predict_price_changes.py` (informational) |
 | `ron-db-maintenance` | Sun 03:00 | `db_maintenance.py`, `backup_database.py`, `rotate_logs.py` |
@@ -81,6 +82,18 @@ editing selectors. On 27 Nov 2026 a hidden `#recaptchaButton` took
 `button[type=submit]`, and the visible `#btnSignIn` has no type
 attribute. Run the real pipeline as soon as it's fixed (see Routine
 commands).
+
+How login works (since 29 Nov 2026): the cached access token (1h life),
+then the OIDC refresh token (no browser, no reCAPTCHA; 180-day life,
+rotates on every use), and only then the sign-in form, which saves a
+fresh refresh token. All three live in `data/.browser_state/session.json`
+(owner-only, gitignored; never print or commit it). `ron-session-keepalive`
+runs this daily and pushes a high-priority ntfy alert when all three
+fail, so a broken login shows up days before a deadline. A low-priority
+"login note" means the refresh token was missing or rejected and the
+form was needed; one is normal after the token expires, repeats are not.
+Check which path the pipeline used: `grep -h "renewed with refresh\|via
+headless\|Restored existing" logs/autonomous_gw*.log | tail`.
 
 **Submission partly failed.** Transfers and picks are separate POSTs.
 Check `FPLSubmissionClient().get_my_team()` (15 picks, no duplicates,

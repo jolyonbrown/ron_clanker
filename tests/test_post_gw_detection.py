@@ -13,12 +13,12 @@ wf = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(wf)
 
 
-def _run(argv, detect_result):
+def _run(argv, detect_result, refresh_ok=True, processed=True):
     calls = []
 
     def fake_run_script(name, args=None, description=None):
         calls.append(('script', name))
-        return True, ''
+        return refresh_ok, ''
 
     def fake_detect(db, force=False):
         calls.append(('detect',))
@@ -26,7 +26,7 @@ def _run(argv, detect_result):
 
     with patch.object(wf, 'run_script', side_effect=fake_run_script), \
          patch.object(wf, 'get_completed_gameweek', side_effect=fake_detect), \
-         patch.object(wf, 'check_already_processed', return_value=True), \
+         patch.object(wf, 'check_already_processed', return_value=processed), \
          patch.object(wf, 'Database', return_value=MagicMock()), \
          patch.object(wf, 'load_config', return_value={}), \
          patch.object(sys, 'argv', ['post_gameweek_workflow.py'] + argv):
@@ -51,3 +51,13 @@ def test_explicit_gw_skips_detection_but_still_refreshes():
     assert rc == 0
     assert ('detect',) not in calls
     assert calls[0] == ('script', 'collect_fpl_data.py')
+
+
+def test_failed_refresh_with_nothing_detected_exits_nonzero():
+    rc, _ = _run([], detect_result=None, refresh_ok=False)
+    assert rc == 1
+
+
+def test_failed_refresh_with_already_processed_exits_nonzero():
+    rc, _ = _run([], detect_result=12, refresh_ok=False, processed=True)
+    assert rc == 1
