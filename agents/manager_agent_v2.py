@@ -1666,6 +1666,18 @@ Captain: {captain['web_name']}
 
             except Exception as e:
                 logger.warning(f"Ron: TransferOptimizer failed: {e}. Falling back to basic logic.")
+                # Slack is muted, so a silent fallback to the form-based
+                # rule could run for weeks unseen
+                try:
+                    from notifications import ntfy
+                    ntfy.send(f"GW{gameweek}: transfer optimizer failed "
+                              f"({type(e).__name__}); basic form-based "
+                              f"transfer logic used instead. Check the "
+                              f"pipeline log.",
+                              title='Ron: transfer optimizer failed',
+                              priority='high', tags='warning')
+                except Exception:
+                    pass
                 return self._decide_transfers_fallback(current_team, gameweek)
         else:
             logger.info("Ron: Using basic transfer logic (ML not available)")

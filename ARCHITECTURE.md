@@ -31,10 +31,15 @@ creates a transient timer 6h before the next deadline. That fires
 2. **Select** — `pre_deadline_selection.py` → `RonManager.make_weekly_decision`
    (`agents/manager_agent_v2.py`):
    - predictions for the 8-GW horizon (below);
-   - transfers: `agents/transfer_optimizer.py` — per-position options
-     scored over 8 GWs; make a single free transfer only if it gains
-     ≥ 2.0 pts/GW (≥ 1.5 with several FTs banked); forced sales only for
-     players gone or out ≥ 3 of the next 4 GWs;
+   - transfers: `agents/transfer_optimizer.py` — XI-aware: a swap is
+     worth what it adds, summed over 8 GWs, to the best formation-legal
+     XI's xP + the captain's second share + 0.25 × outfield bench; any of
+     the 15 can be sold. Greedy single swaps while each gains ≥ 4 pts
+     (the first only > 0 when 5 FTs are banked); no hits. Forced sales
+     (players gone or out ≥ 3 of the next 4 GWs) go first. Optional
+     swaps use raw xP: the ownership multipliers of the LOW/BOLD risk
+     strategy no longer steer them. The legacy raw-xP scan remains behind
+     `XI_AWARE = False`;
    - chips: `services/chip_strategy.py` — plan every available chip over
      its window; play only if EV clears an absolute floor AND beats the
      best visible future by a premium; at window end, team chips (BB/TC)

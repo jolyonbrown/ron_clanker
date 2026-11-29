@@ -192,6 +192,9 @@ class TransferOptimizer:
                     'web_name': p['web_name'],
                     'element_type': p['element_type'],
                     'now_cost': p['now_cost'],
+                    # the squad row's selling price is what the sale
+                    # raises; now_cost overstates it after a price rise
+                    'selling_price': player.get('selling_price') or p['now_cost'],
                     'status': status,
                     'chance_of_playing': cop,
                     'reason': reason,
@@ -331,6 +334,11 @@ class TransferOptimizer:
                     print(f"   🚫 {up['web_name']} - {up['reason']}")
 
             current_team_ids = {p['player_id'] for p in current_team}
+            forced_clubs = self._club_map(list(current_team_ids))
+            forced_counts: Dict[Optional[int], int] = {}
+            for pid in current_team_ids:
+                c = forced_clubs.get(pid)
+                forced_counts[c] = forced_counts.get(c, 0) + 1
 
             for unavailable in unavailable_players:
                 if remaining_fts <= 0:
@@ -348,9 +356,23 @@ class TransferOptimizer:
                     bank=bank
                 )
 
+                # max-3-per-club against the running squad
+                if replacement_options:
+                    forced_clubs.update(self._club_map(
+                        [o.player_in_id for o in replacement_options]))
+                out_club = forced_clubs.get(unavailable['player_id'])
+                replacement_options = [
+                    o for o in replacement_options
+                    if forced_counts.get(forced_clubs.get(o.player_in_id), 0) + 1
+                    - (1 if forced_clubs.get(o.player_in_id) == out_club else 0)
+                    <= MAX_PER_CLUB]
+
                 if replacement_options:
                     best = replacement_options[0]
                     forced_transfers.append(best)
+                    in_club = forced_clubs.get(best.player_in_id)
+                    forced_counts[out_club] = forced_counts.get(out_club, 1) - 1
+                    forced_counts[in_club] = forced_counts.get(in_club, 0) + 1
                     remaining_fts -= 1
 
                     # Update tracking for next iteration
@@ -366,6 +388,12 @@ class TransferOptimizer:
                 else:
                     if self.verbose:
                         print(f"\n   ❌ No affordable replacement found for {unavailable['web_name']}")
+
+        if self.XI_AWARE:
+            return self._xi_aware_result(
+                current_team, multi_gw_predictions, current_gw, horizon,
+                bank, free_transfers, remaining_fts, forced_transfers,
+                unavailable_players)
 
         # Step 2: Evaluate transfer options for each position (with remaining FTs)
         position_options = {}
@@ -509,6 +537,246 @@ class TransferOptimizer:
             self._print_analysis(result, current_gw, horizon)
 
         return result
+
+    # ------------------------------------------------------------------
+    # XI-aware transfer evaluation
+    #
+    # A transfer is worth what it adds to the points the squad can
+    # actually score: per GW, the best formation-legal XI's xP plus the
+    # captain's second share, plus a small weight on the outfield bench
+    # (autosub cover). The legacy scan valued a swap by raw xP in minus
+    # xP out, so upgrading a bench player looked like real points, and it
+    # only ever considered selling the two worst-value (xP per £) players
+    # per position, usually the cheapest bench fodder.
+    #
+    # 2025-26 replay (horizon 8, ron_clanker-sf3a): legacy 1677
+    # chipless / 1807 with chips (7 / 43 transfers). XI-aware at
+    # XI_FT_GAIN 4, bench 0.25: 1832 / 1908. Every bar from 2 to 4 beat
+    # legacy in both modes (1791-1832 / 1859-1908); 8+ gave the gain back.
+    # Decay 0.9 and bench 0 / 0.1 / 0.4 were flat or worse. Hits never
+    # helped (bars 6-20: -16..0), so XI_HIT_GAIN stays off.
+    # ------------------------------------------------------------------
+    XI_AWARE = True
+    XI_FT_GAIN = 4.0          # min squad-value gain over the horizon, per FT
+    XI_HIT_GAIN = None        # min gain to take a -4 hit (None = never)
+    XI_MAX_HITS = 1
+    XI_BENCH_WEIGHT = 0.25
+    XI_CANDIDATES = None      # replacements tried per player out (None = all
+                              # affordable; a raw-xP cut-off can drop the one
+                              # whose xP lands in the GWs the XI is weak)
+    XI_DECAY = 1.0            # per-GW weight decay over the horizon
+    XI_FT_CAP = 5             # FPL banks at most 5 FTs
+    XI_GAIN_AT_CAP = 0.0      # bar for the FT that would otherwise be lost
+
+    @staticmethod
+    def _xi_value(squad: List[Tuple[int, float]], bench_weight: float) -> float:
+        """Best-XI xP + captain share + bench_weight * outfield bench xP.
+
+        squad: (element_type, xp) for all 15. With a legal 2/5/5/3 squad the
+        formation maxima (5 DEF, 5 MID, 3 FWD) can never bind, so the best
+        XI is: top GK, the formation minima (3 DEF, 2 MID, 1 FWD) by xP,
+        then the best 4 remaining outfielders.
+        """
+        by = {1: [], 2: [], 3: [], 4: []}
+        for t, x in squad:
+            by[t].append(x)
+        for v in by.values():
+            v.sort(reverse=True)
+        xi = by[1][:1] + by[2][:3] + by[3][:2] + by[4][:1]
+        rest = sorted(by[2][3:] + by[3][2:] + by[4][1:], reverse=True)
+        xi += rest[:4]
+        if not xi:
+            return 0.0
+        return sum(xi) + max(xi) + bench_weight * sum(rest[4:])
+
+    def _squad_value(self, squad: Dict[int, int],
+                     multi: Dict[int, Dict[int, float]],
+                     gws: List[int]) -> float:
+        total = 0.0
+        for k, gw in enumerate(gws):
+            total += (self.XI_DECAY ** k) * self._xi_value(
+                [(t, multi.get(pid, {}).get(gw, 0.0))
+                 for pid, t in squad.items()],
+                self.XI_BENCH_WEIGHT)
+        return total
+
+    def _xi_pool(self, exclude: set) -> Dict[int, List[Dict]]:
+        """Buyable players by position (same availability filter as
+        _find_replacements)."""
+        rows = self.db.execute_query("""
+            SELECT id, web_name, element_type, now_cost, team_id
+            FROM players
+            WHERE status IN ('a', 'd')
+              AND (chance_of_playing_next_round IS NULL
+                   OR chance_of_playing_next_round >= 50)""")
+        pool: Dict[int, List[Dict]] = {1: [], 2: [], 3: [], 4: []}
+        for r in rows:
+            if r['id'] in exclude or r['element_type'] not in pool:
+                continue
+            pool[r['element_type']].append(dict(r))
+        return pool
+
+    def _xi_aware_optional(self, team: List[Dict],
+                           multi: Dict[int, Dict[int, float]],
+                           current_gw: int, horizon: int, bank: float,
+                           free_transfers: int,
+                           protected: Optional[set] = None
+                           ) -> Tuple[List[TransferOption],
+                                      List[TransferOption]]:
+        """Greedy: repeatedly make the single swap that most raises squad
+        value while it clears the FT bar (then, optionally, the hit bar).
+        Returns (chosen, top alternatives from the first pass)."""
+        gws = list(range(current_gw, current_gw + horizon))
+        squad = {p['player_id']: p['element_type'] for p in team}
+        names = {p['player_id']: p.get('web_name', str(p['player_id']))
+                 for p in team}
+        sell = {p['player_id']: p.get('selling_price', p['now_cost']) / 10.0
+                for p in team}
+        pool = self._xi_pool(exclude=set(squad))
+        for pos in pool:
+            for c in pool[pos]:
+                c['total'] = sum(multi.get(c['id'], {}).get(gw, 0.0)
+                                 for gw in gws)
+            pool[pos].sort(key=lambda c: c['total'], reverse=True)
+        clubs = self._club_map(list(squad))
+        for pos in pool:
+            for c in pool[pos]:
+                clubs[c['id']] = c['team_id']
+        counts: Dict[Optional[int], int] = {}
+        for pid in squad:
+            counts[clubs.get(pid)] = counts.get(clubs.get(pid), 0) + 1
+
+        chosen: List[TransferOption] = []
+        considered: List[TransferOption] = []
+        hits = 0
+        # players bought this week (forced replacements included) are never
+        # sold again in the same pass
+        bought: set = set(protected or ())
+        while True:
+            base = self._squad_value(squad, multi, gws)
+            best = None
+            options = []
+            for out_id, pos in squad.items():
+                if out_id in bought:
+                    continue
+                budget = sell[out_id] + bank + 1e-9
+                out_club = clubs.get(out_id)
+                tried = 0
+                for c in pool[pos]:
+                    if self.XI_CANDIDATES is not None and tried >= self.XI_CANDIDATES:
+                        break
+                    if c['id'] in squad or c['now_cost'] / 10.0 > budget:
+                        continue
+                    in_club = c['team_id']
+                    if (counts.get(in_club, 0) + 1
+                            - (1 if in_club == out_club else 0)) > MAX_PER_CLUB:
+                        continue
+                    tried += 1
+                    trial = dict(squad)
+                    del trial[out_id]
+                    trial[c['id']] = pos
+                    gain = self._squad_value(trial, multi, gws) - base
+                    options.append((gain, out_id, c))
+                    if best is None or gain > best[0]:
+                        best = (gain, out_id, c)
+            if not chosen:
+                options.sort(key=lambda o: o[0], reverse=True)
+                considered = [self._xi_option(g, o, c, names, sell, multi, gws)
+                              for g, o, c in options[:9]]
+            if best is None:
+                break
+            gain, out_id, c = best
+            if len(chosen) < free_transfers:
+                # at the cap, an unused FT is lost next week, so the first
+                # one only has to be positive
+                bar = (self.XI_GAIN_AT_CAP
+                       if free_transfers >= self.XI_FT_CAP and not chosen
+                       else self.XI_FT_GAIN)
+                if gain < bar:
+                    break
+            elif (self.XI_HIT_GAIN is not None and hits < self.XI_MAX_HITS
+                  and gain >= self.XI_HIT_GAIN):
+                hits += 1
+            else:
+                break
+            chosen.append(self._xi_option(gain, out_id, c, names, sell,
+                                          multi, gws))
+            bank += sell[out_id] - c['now_cost'] / 10.0
+            out_club = clubs.get(out_id)
+            counts[out_club] = counts.get(out_club, 1) - 1
+            counts[c['team_id']] = counts.get(c['team_id'], 0) + 1
+            del squad[out_id]
+            squad[c['id']] = c['element_type']
+            names[c['id']] = c['web_name']
+            sell[c['id']] = c['now_cost'] / 10.0
+            bought.add(c['id'])
+        return chosen, considered
+
+    @staticmethod
+    def _xi_option(gain, out_id, c, names, sell, multi, gws) -> TransferOption:
+        return TransferOption(
+            position=c['element_type'],
+            position_name=POSITIONS[c['element_type']],
+            player_out_id=out_id,
+            player_out_name=names.get(out_id, str(out_id)),
+            player_out_price=sell[out_id],
+            player_in_id=c['id'],
+            player_in_name=c['web_name'],
+            player_in_price=c['now_cost'] / 10.0,
+            gw_predictions=[(gw, multi.get(out_id, {}).get(gw, 0.0),
+                             multi.get(c['id'], {}).get(gw, 0.0))
+                            for gw in gws],
+            total_gain=gain,
+            avg_gain_per_gw=gain / len(gws),
+            fixtures_out=[], fixtures_in=[],
+            price_change_urgency='LOW',
+            alternatives_count=0,
+        )
+
+    def _xi_aware_result(self, current_team, multi, current_gw, horizon,
+                         bank, free_transfers, remaining_fts,
+                         forced_transfers, unavailable_players) -> Dict:
+        team = [dict(p) for p in current_team]
+        for t in forced_transfers:
+            team = [p for p in team if p['player_id'] != t.player_out_id]
+            team.append({'player_id': t.player_in_id,
+                         'web_name': t.player_in_name,
+                         'element_type': t.position,
+                         'now_cost': int(round(t.player_in_price * 10)),
+                         'selling_price': int(round(t.player_in_price * 10))})
+        optional, considered = self._xi_aware_optional(
+            team, multi, current_gw, horizon, bank, remaining_fts,
+            protected={t.player_in_id for t in forced_transfers})
+        recommended = forced_transfers + optional
+        if recommended:
+            total = sum(t.total_gain for t in recommended)
+            action = 'MAKE_MULTI' if len(recommended) > 1 else 'MAKE'
+            reasoning = (f'{len(forced_transfers)} forced + {len(optional)} '
+                         f'optional transfer(s); squad-value gain '
+                         f'+{total:.1f}pts over {horizon} GWs.')
+        else:
+            action = 'ROLL'
+            reasoning = (f'No transfer adds {self.XI_FT_GAIN:.1f}+ pts of '
+                         f'XI value over {horizon} GWs. Rolling FT.')
+        by_position: Dict[int, List[TransferOption]] = {}
+        for o in considered:
+            by_position.setdefault(o.position, []).append(o)
+        return {
+            'recommendation': action,
+            'best_transfer': considered[0] if considered else None,
+            'recommended_transfers': recommended,
+            'forced_transfers': forced_transfers,
+            'optional_transfers': optional,
+            'top_3_transfers': considered[:3],
+            'by_position': by_position,
+            'reasoning': reasoning,
+            'chip_recommendation': None,
+            'free_transfers': free_transfers,
+            'remaining_fts_after_forced': remaining_fts,
+            'transfers_to_make': len(recommended),
+            'unavailable_players': unavailable_players,
+            'data_visible': True,
+        }
 
     def _club_map(self, player_ids: List[int]) -> Dict[int, int]:
         """player_id -> club (team_id) for the given ids."""
