@@ -926,6 +926,7 @@ class FPLSubmissionClient:
         new_players = draft_player_ids - current_picks
         removed_players = current_picks - draft_player_ids
 
+        submitted_transfers = 0
         if new_players:
             # FPL's /transfers/ endpoint validates that every (element_in,
             # element_out) pair is the same element_type regardless of the
@@ -1033,6 +1034,7 @@ class FPLSubmissionClient:
                     'selling_price': selling_price,
                 })
 
+            submitted_transfers = len(transfers_for_api)
             if transfers_for_api:
                 transfer_chip = chip_used if chip_used in ('wildcard', 'freehit') else None
                 transfer_result = self.submit_transfers(gameweek, transfers_for_api, chip=transfer_chip)
@@ -1074,7 +1076,10 @@ class FPLSubmissionClient:
                 db.confirm_draft_to_current(gameweek)
                 logger.info(f"Draft confirmed as current team for GW{gameweek}")
 
-            transfer_count = len(draft_transfers) if draft_transfers else 0
+            # What was actually posted to FPL, not the logged plan: the
+            # transfers table gains a copy of the plan on every pipeline
+            # re-run (GW12 2026-27: four runs, '8 transfer(s)' for 2).
+            transfer_count = submitted_transfers
             captain = next((p for p in draft_team if p['is_captain']), None)
             captain_name = captain['web_name'] if captain else 'Unknown'
 

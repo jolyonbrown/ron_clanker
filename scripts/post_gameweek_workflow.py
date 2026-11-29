@@ -196,6 +196,32 @@ Examples:
         'ml_update': None
     }
 
+    # =========================================================================
+    # STEP 1: Refresh FPL Data
+    # =========================================================================
+    # Refresh BEFORE detecting the completed GW: detection reads local
+    # gameweeks.finished, which only this refresh updates. Detecting first
+    # left a finished GW unseen until the next day's 02:30 collection
+    # (GW7 2026-10-20, ron_clanker-vqn6). The refresh writes no
+    # player_gameweek_history, so the already-processed check is unaffected.
+    print("\n" + "-" * 80)
+    print("STEP 1: REFRESH FPL DATA")
+    print("-" * 80)
+
+    success, output = run_script(
+        'collect_fpl_data.py',
+        description='FPL data refresh'
+    )
+    results['fpl_data_refresh'] = success
+
+    if success:
+        print("✅ FPL data refreshed successfully")
+        if args.verbose:
+            print(output[-500:] if len(output) > 500 else output)
+    else:
+        print("❌ FPL data refresh failed")
+        print(output[-500:] if len(output) > 500 else output)
+
     # Determine which gameweek to process
     if args.gw:
         gameweek = args.gw
@@ -215,27 +241,6 @@ Examples:
         return 0
 
     print(f"\n🔄 Starting post-GW{gameweek} workflow...")
-
-    # =========================================================================
-    # STEP 1: Refresh FPL Data
-    # =========================================================================
-    print("\n" + "-" * 80)
-    print("STEP 1: REFRESH FPL DATA")
-    print("-" * 80)
-
-    success, output = run_script(
-        'collect_fpl_data.py',
-        description='FPL data refresh'
-    )
-    results['fpl_data_refresh'] = success
-
-    if success:
-        print("✅ FPL data refreshed successfully")
-        if args.verbose:
-            print(output[-500:] if len(output) > 500 else output)
-    else:
-        print("❌ FPL data refresh failed")
-        print(output[-500:] if len(output) > 500 else output)
 
     # =========================================================================
     # STEP 2: Collect Post-GW Data

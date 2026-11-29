@@ -538,7 +538,16 @@ class Database:
         reasoning: str = "",
         expected_gain: Optional[float] = None
     ) -> int:
-        """Log a transfer."""
+        """Log a transfer. Idempotent per (gameweek, out, in): a pipeline
+        re-run re-logs the same plan, and duplicate rows inflated every
+        count read from this table (GW12 2026-27: 8 rows for 2 transfers).
+        Returns the existing row's id when it is already logged."""
+        existing = self.execute_query(
+            "SELECT id FROM transfers WHERE gameweek = ? AND player_out_id = ?"
+            " AND player_in_id = ? ORDER BY id LIMIT 1",
+            (gameweek, player_out_id, player_in_id))
+        if existing:
+            return existing[0]['id']
         query = """
             INSERT INTO transfers
             (gameweek, player_out_id, player_in_id, transfer_cost,
