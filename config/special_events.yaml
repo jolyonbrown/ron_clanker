@@ -1,23 +1,21 @@
 # Special Events Configuration
-# These override normal FPL rules for specific gameweeks/periods
-# Update each season as FPL announces special rules
+# These override normal FPL rules for specific gameweeks/periods.
+# Update each season as FPL announces special rules. Entries apply ONLY
+# while `season` matches the current FPL season (services/
+# free_transfer_tracker.py::season_events), so a stale file is ignored
+# rather than inventing free transfers. The live FT count comes from
+# FPL's /my-team/ anyway; this file only feeds the fallback.
 
-season: "2025/26"
+season: "2026/27"
 
-# Free Transfer Top-ups
-# When triggered, manager's FT count is topped up TO the specified value
-ft_topups:
-  - name: "AFCON 2025/26"
-    description: "AFCON window - all managers topped up to 5 FTs"
-    trigger_after_gw: 15      # Applies after GW15 deadline passes
-    effective_from_gw: 16     # Available from GW16 onwards
-    topup_to: 5               # Top up TO this value (not add)
-    carry_over: true          # Can be banked across gameweeks
+# Free Transfer Top-ups: when triggered, the FT count is topped up TO
+# `topup_to` (not added). None announced for 2026/27.
+ft_topups: []
 
-# Future examples (commented out):
+# Example (2025/26 AFCON window):
 # ft_topups:
-#   - name: "Winter World Cup 2026"
-#     trigger_after_gw: 12
-#     effective_from_gw: 13
+#   - name: "AFCON 2025/26"
+#     trigger_after_gw: 15      # applies after the GW15 deadline
+#     effective_from_gw: 16     # available from GW16
 #     topup_to: 5
 #     carry_over: true

@@ -125,6 +125,15 @@ After downtime: sweep job outputs (above) and grep the latest
 4. Recreate `config/season_YYYY_YY.json` (manager changes, promoted
    club priors) for the component prior.
 5. Rebuild the backtest DB: `scripts/build_backtest_db.sh YYYY-YY`.
+6. Set `season:` in `config/special_events.yaml` to the new season and
+   list any FT top-ups FPL announces (AFCON-style windows). Entries for
+   another season are ignored, never applied.
+
+Free transfers come from FPL's own `/my-team/` `transfers.limit` minus
+`made` (`services/free_transfer_tracker.py`); the entry-history
+reconstruction is only a fallback, and its disagreement with FPL is
+logged as a warning. The reconstruction miscounted at GW14 2026-27 (-4
+hit) and a stale AFCON top-up would have claimed 5 FTs at GW16.
 
 ## Configuration
 

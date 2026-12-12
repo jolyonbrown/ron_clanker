@@ -69,9 +69,11 @@ def load_special_events() -> Dict:
         return {}
     try:
         with open(config_path) as f:
-            return yaml.safe_load(f) or {}
+            config = yaml.safe_load(f) or {}
     except Exception:
         return {}
+    from services.free_transfer_tracker import season_events
+    return season_events(config)
 
 
 class RulesEngine:

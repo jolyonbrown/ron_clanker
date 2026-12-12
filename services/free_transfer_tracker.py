@@ -1,9 +1,16 @@
 """
 Free Transfer Tracker Service
 
-Fetches and calculates available free transfers from FPL API.
-Uses the entry history endpoint to track transfer usage per gameweek.
-Supports special events (e.g., AFCON) via config/special_events.yaml.
+Free transfers available to Ron's entry for the next gameweek.
+
+The authoritative count is FPL's own: the authenticated /my-team/
+endpoint's `transfers.limit` (minus `made`). The entry-history
+reconstruction is only a fallback when that call fails. On GW14 2026-27
+the reconstruction said 2 and FPL said 1, and Ron paid a -4 hit.
+
+Special events (e.g. AFCON top-ups) come from config/special_events.yaml
+and apply only when its `season` is the current one: a stale 2025/26
+AFCON entry would have told Ron he had 5 FTs at GW16 2026-27 (FPL: 1).
 
 Usage:
     from services.free_transfer_tracker import FreeTransferTracker
@@ -15,12 +22,35 @@ Usage:
 
 import logging
 import requests
+from datetime import date
 from pathlib import Path
 from typing import Dict, Optional, List
 
 import yaml
 
 logger = logging.getLogger(__name__)
+
+
+def current_season(today: Optional[date] = None) -> str:
+    """FPL season label, e.g. '2026/27'. Seasons start in August;
+    July belongs to the new season (pre-season squads)."""
+    today = today or date.today()
+    start = today.year if today.month >= 7 else today.year - 1
+    return f"{start}/{(start + 1) % 100:02d}"
+
+
+def season_events(config: Dict, today: Optional[date] = None) -> Dict:
+    """Return the special-events config only if it is for this season."""
+    if not config:
+        return {}
+    season = str(config.get('season', '')).strip()
+    if season != current_season(today):
+        if config.get('ft_topups'):
+            logger.warning(
+                f"special_events.yaml is for season {season or '?'} "
+                f"(now {current_season(today)}): ignoring its FT top-ups")
+        return {}
+    return config
 
 FPL_BASE_URL = "https://fantasy.premierleague.com/api"
 MAX_BANKED_TRANSFERS = 5
@@ -32,9 +62,12 @@ class FreeTransferTracker:
     Calculates available free transfers from FPL API history data.
 
     FPL Rules:
-    - 1 free transfer per gameweek (accumulates after each deadline)
+    - 1 free transfer per gameweek (accumulates after each deadline),
+      none accrued for the entry's first GW (the initial squad)
     - Max 5 banked free transfers (1 new + 4 max extra)
-    - Wildcard/Free Hit doesn't consume normal FTs
+    - Wildcard/Free Hit weeks keep the banked FTs but accrue none
+      (fits Ron's 2026-27 record: WC GW3, -4 hit at GW14, FPL limit 1
+      at GW16)
     - Special events (e.g., AFCON) may grant additional FTs via config
     """
 
@@ -50,7 +83,7 @@ class FreeTransferTracker:
             return {}
         try:
             with open(config_path) as f:
-                return yaml.safe_load(f) or {}
+                return season_events(yaml.safe_load(f) or {})
         except Exception as e:
             logger.warning(f"Failed to load special_events.yaml: {e}")
             return {}
@@ -72,7 +105,8 @@ class FreeTransferTracker:
         self,
         team_id: int,
         target_gw: Optional[int] = None,
-        override_ft: Optional[int] = None
+        override_ft: Optional[int] = None,
+        authoritative: bool = True,
     ) -> Dict:
         """
         Fetch and calculate available free transfers for the target gameweek.
@@ -81,6 +115,9 @@ class FreeTransferTracker:
             team_id: FPL team ID
             target_gw: Target gameweek (default: next gameweek)
             override_ft: Manual override for special events (e.g., AFCON 5 FTs)
+            authoritative: read FPL's own count from /my-team/ (needs
+                login; only for the configured entry). Falls back to
+                the history reconstruction if that fails.
 
         Returns:
             {
@@ -91,8 +128,19 @@ class FreeTransferTracker:
                 'last_gw_transfers': int,   # Transfers used last GW
                 'calculation': str,         # Human-readable explanation
                 'is_override': bool,        # Whether override was applied
+                'source': str,              # 'fpl', 'history' or 'override'
             }
         """
+        # FPL's own count first, independent of the public endpoints: a
+        # history outage must not hide it (a same-GW re-run after the
+        # only FT is spent would otherwise default to 1 and pay -4).
+        live = (self._fetch_fpl_transfers(team_id)
+                if authoritative and override_ft is None else None)
+        if authoritative and override_ft is None and (
+                live is None or live['free_transfers'] is None):
+            logger.warning("FreeTransferTracker: FPL /my-team/ unavailable; "
+                           "using the history reconstruction")
+
         try:
             # Get current/next gameweek if not specified
             if target_gw is None:
@@ -108,48 +156,116 @@ class FreeTransferTracker:
             # Get bank and value from entry
             bank = entry.get('last_deadline_bank', 0) / 10.0
             team_value = entry.get('last_deadline_value', 1000) / 10.0
-
-            # Apply override if provided
-            if override_ft is not None:
-                actual_ft = override_ft
-                is_override = True
-                calculation = f"Override: {override_ft} FTs (calculated was {ft_data['free_transfers']})"
-            else:
-                actual_ft = ft_data['free_transfers']
-                is_override = False
-                calculation = ft_data['calculation']
-
-            result = {
-                'free_transfers': actual_ft,
-                'bank': bank,
-                'team_value': team_value,
-                'banked_before': ft_data['banked_before'],
-                'last_gw_transfers': ft_data['last_gw_transfers'],
-                'calculation': calculation,
-                'is_override': is_override,
-                'target_gw': target_gw,
-            }
-
-            logger.info(
-                f"FreeTransferTracker: GW{target_gw} - {actual_ft} FTs available "
-                f"(bank: £{bank}m) - {calculation}"
-            )
-
-            return result
-
         except Exception as e:
             logger.error(f"FreeTransferTracker: Error fetching FT data: {e}")
-            # Return safe default
-            return {
-                'free_transfers': 1,
-                'bank': 0.0,
-                'team_value': 100.0,
-                'banked_before': 0,
-                'last_gw_transfers': 0,
-                'calculation': f"Error: {e}, defaulting to 1 FT",
-                'is_override': False,
-                'target_gw': target_gw,
-            }
+            if live is None or live['free_transfers'] is None:
+                # Return safe default
+                return {
+                    'free_transfers': override_ft if override_ft is not None else 1,
+                    'bank': 0.0,
+                    'team_value': 100.0,
+                    'banked_before': 0,
+                    'last_gw_transfers': 0,
+                    'calculation': f"Error: {e}, defaulting to "
+                                   f"{override_ft if override_ft is not None else 1} FT",
+                    'is_override': override_ft is not None,
+                    'target_gw': target_gw,
+                    'source': 'override' if override_ft is not None else 'default',
+                }
+            ft_data = {'free_transfers': None, 'banked_before': 0,
+                       'last_gw_transfers': 0,
+                       'calculation': f'history unavailable ({e})'}
+            bank, team_value = 0.0, 100.0
+
+        source = 'history'
+        if live is not None and live['free_transfers'] is None:
+            # WC/FH active: FPL gives no FT count but its bank is current
+            if live['bank'] is not None:
+                bank = live['bank']
+            if live['value'] is not None:
+                team_value = live['value']
+        elif live is not None:
+            calc_ft = ft_data['free_transfers']
+            ft_data = dict(ft_data)
+            ft_data['free_transfers'] = live['free_transfers']
+            ft_data['calculation'] = (
+                f"FPL /my-team/: limit {live['limit']}, made "
+                f"{live['made']} -> {live['free_transfers']} FTs "
+                f"(history reconstruction: {calc_ft})")
+            if live['bank'] is not None:
+                bank = live['bank']
+            if live['value'] is not None:
+                team_value = live['value']
+            source = 'fpl'
+            if calc_ft is not None and calc_ft != live['free_transfers']:
+                logger.warning(
+                    f"FreeTransferTracker: history reconstruction says "
+                    f"{calc_ft} FTs, FPL says {live['free_transfers']}; "
+                    f"using FPL")
+
+        # Apply override if provided
+        if override_ft is not None:
+            actual_ft = override_ft
+            is_override = True
+            calculation = f"Override: {override_ft} FTs (calculated was {ft_data['free_transfers']})"
+            source = 'override'
+        else:
+            actual_ft = ft_data['free_transfers']
+            is_override = False
+            calculation = ft_data['calculation']
+
+        result = {
+            'free_transfers': actual_ft,
+            'bank': bank,
+            'team_value': team_value,
+            'banked_before': ft_data['banked_before'],
+            'last_gw_transfers': ft_data['last_gw_transfers'],
+            'calculation': calculation,
+            'is_override': is_override,
+            'target_gw': target_gw,
+            'source': source,
+        }
+
+        logger.info(
+            f"FreeTransferTracker: GW{target_gw} - {actual_ft} FTs available "
+            f"(bank: £{bank}m) - {calculation}"
+        )
+
+        return result
+
+    def _fetch_fpl_transfers(self, team_id: int) -> Optional[Dict]:
+        """FPL's own transfer state for the logged-in entry, or None.
+
+        /my-team/ `transfers`: {limit, made, cost, status, bank, value}.
+        status 'cost' = normal week (limit = free transfers this GW);
+        'unlimited' = wildcard/free hit active or pre-season: no FT
+        count (free_transfers None), but bank/value are still live.
+        """
+        try:
+            from services.fpl_submission import FPLSubmissionClient
+            client = FPLSubmissionClient(dry_run=True)
+            if client.team_id and int(client.team_id) != int(team_id):
+                return None
+            if not client.login():
+                return None
+            team = client.get_my_team() or {}
+        except Exception as e:
+            logger.warning(f"FreeTransferTracker: /my-team/ fetch failed: {e}")
+            return None
+        t = team.get('transfers') or {}
+        if not t:
+            return None
+        limit, made = t.get('limit'), t.get('made')
+        made = made if isinstance(made, int) else 0
+        counted = t.get('status') == 'cost' and isinstance(limit, int)
+        return {
+            'limit': limit if counted else None,
+            'made': made,
+            # None in 'unlimited' mode: bank/value still live, FTs not
+            'free_transfers': max(0, limit - made) if counted else None,
+            'bank': t['bank'] / 10.0 if isinstance(t.get('bank'), int) else None,
+            'value': t['value'] / 10.0 if isinstance(t.get('value'), int) else None,
+        }
 
     def _fetch_team_entry(self, team_id: int) -> Dict:
         """Fetch team entry data."""
@@ -216,6 +332,10 @@ class FreeTransferTracker:
         topups = self._special_events.get('ft_topups', [])
         topup_triggers = {t['trigger_after_gw']: t for t in topups if 'trigger_after_gw' in t}
 
+        chip_gws = {c.get('event') for c in history.get('chips', [])
+                    if c.get('name') in ('wildcard', 'freehit')}
+        first_gw = current_history[0]['event']
+
         for gw_data in current_history:
             gw_num = gw_data['event']
             transfers_used = gw_data['event_transfers']
@@ -224,7 +344,11 @@ class FreeTransferTracker:
             available = min(MAX_BANKED_TRANSFERS, banked + 1)
 
             # Calculate what's banked after this GW
-            if transfers_used <= available:
+            if gw_num == first_gw:
+                banked = 0              # initial squad: nothing accrues
+            elif gw_num in chip_gws:
+                pass                    # WC/FH: bank kept, none accrued
+            elif transfers_used <= available:
                 banked = available - transfers_used
             else:
                 banked = 0
